@@ -43,7 +43,6 @@ async function api(path, method = 'GET', body) {
 
 // --- Auth ------------------------------------------------------------
 async function showLogin() {
-    stopVersionPolling();
   $('#login-view').hidden = false;
   $('#main-view').hidden = true;
 }
@@ -57,7 +56,6 @@ async function showApp() {
   document.querySelectorAll('[data-admin-only]').forEach((el) => {
     el.style.display = v && v.role === 'Admin' ? '' : 'none';
   });
-  startVersionPolling();
   route();
 }
 
@@ -98,59 +96,7 @@ $('#btn-logout').addEventListener('click', async () => {
   localStorage.removeItem('lv_token');
   localStorage.removeItem('lv_viewer');
   location.hash = '';
-    stopVersionPolling();
   showLogin();
-});
-
-// --- Update popup ----------------------------------------------------
-// Polls GET /api/version every 60s. Baseline = first version seen.
-// When it changes, show "A new version of LeadsVault is available" with
-// "Reload to update" (reloads in place, same session) and "Later"
-// (dismisses only that version). "Later" records the dismissal
-// synchronously from the version that triggered the popup (no re-fetch,
-// so a slow or failed request can never leave it un-dismissed) and moves
-// the baseline forward, so this page session never re-shows it for that
-// version even if storage is unavailable. Polling runs only while the app
-// is shown; it stops on logout / on the login screen.
-let baselineVersion = null;
-let lastSeenVersion = null;
-let pendingUpdateVersion = null;
-let versionTimer = null;
-function stopVersionPolling() {
-    if (versionTimer) { clearInterval(versionTimer); versionTimer = null; }
-    const m = document.getElementById('update-modal');
-    if (m) m.hidden = true;
-}
-function startVersionPolling() {
-    if (versionTimer) return;
-    const check = async () => {
-          try {
-                  const data = await api('/api/version', 'GET');
-                  const v = data.version;
-                  if (!v) return;
-                  lastSeenVersion = v;
-                  if (!baselineVersion) { baselineVersion = v; return; }
-                  const dismissed = localStorage.getItem('lv_dismissed_version');
-                  if (v !== baselineVersion && v !== dismissed) {
-                            pendingUpdateVersion = v;
-                            $('#update-modal').hidden = false;
-                  } else {
-                            $('#update-modal').hidden = true;
-                  }
-          } catch { /* offline/transient: never wipe the session for this */ }
-    };
-    check();
-    versionTimer = setInterval(check, 60000);
-}
-$('#btn-update-reload').addEventListener('click', () => location.reload());
-$('#btn-update-later').addEventListener('click', () => {
-    const v = pendingUpdateVersion || lastSeenVersion;
-    if (v) {
-          try { localStorage.setItem('lv_dismissed_version', v); } catch {}
-          baselineVersion = v;
-    }
-    pendingUpdateVersion = null;
-    $('#update-modal').hidden = true;
 });
 
 // --- Router ----------------------------------------------------------
