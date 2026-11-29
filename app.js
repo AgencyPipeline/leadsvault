@@ -1,0 +1,598 @@
+// LeadsVault — static frontend (GitHub Pages). Plain JS, no build step.
+// Talks to the Cloudflare Worker API (see config.js for the base URL).
+// LeadsVault branding only; nothing here mentions any other product.
+
+const API = (window.LEADSVAULT_CONFIG && window.LEADSVAULT_CONFIG.API_BASE_URL || '').replace(/\/$/, '');
+
+const SOURCES = ['₹2Lakh+ ad', 'Meta lead form', 'Threads magnet', 'WhatsApp inbound', 'Follow-up / old chat', 'Other'];
+const NEEDS = ['Performance marketing', 'Ads + funnels', 'Landing page', 'ERP / CRM + AI', 'Hiring / closer', 'Other'];
+const AI_STATUSES = ['AI responding', 'Needs human reply', 'Call booked', 'Fee discussed', 'Waiting on partner', 'Cold / no reply'];
+const LEAD_STATUSES = ['New', 'Contacted', 'Follow-up', 'No Response', 'Qualified', 'Disqualified', 'Spam', 'Lost', 'Won - Client'];
+const REASONS = ['Budget', 'No budget', 'Not ready', 'Wrong audience', 'Spam/test', 'Competitor', 'Duplicate', 'Test / dummy data', 'Other'];
+const NEXT_ACTIONS = ['Call', 'WhatsApp message', 'Send proposal', 'Book discovery call', 'Follow up', 'Send trial details', 'Mark qualified', 'Mark lost', 'Other'];
+const DEAL_STAGES = ['New', 'Contacted', 'Discovery call', 'Proposal', 'Negotiation', 'Won', 'Lost'];
+const ROLES = ['Admin', 'Manager', 'Closer'];
+
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const token = () => localStorage.getItem('lv_token') || '';
+const viewer = () => JSON.parse(localStorage.getItem('lv_viewer') || 'null');
+
+let leadsCache = [];
+let leadsView = 'all';
+let leadsMode = 'table';
+let leadsFilters = { search: '', status: '', aiStatus: '', source: '', need: '' };
+
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.hidden = false;
+  setTimeout(() => { t.hidden = true; }, 3500);
+}
+
+async function api(path, method = 'GET', body) {
+  const res = await fetch(API + path, {
+    method,
+    headers: { 'content-type': 'application/json', ...(token() ? { authorization: 'Bearer ' + token() } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  return data;
+}
+
+// --- Auth ------------------------------------------------------------
+async function showLogin() {
+  $('#login-view').hidden = false;
+  $('#main-view').hidden = true;
+}
+
+async function showApp() {
+  $('#login-view').hidden = true;
+  $('#main-view').hidden = false;
+  const v = viewer();
+  $('#viewer-info').textContent = v ? `${v.name || v.email} (${v.role})` : '';
+  // Role gating: Team/Settings are Admin-only in the UI (server enforces too).
+  document.querySelectorAll('[data-admin-only]').forEach((el) => {
+    el.style.display = v && v.role === 'Admin' ? '' : 'none';
+  });
+  startVersionPolling();
+  route();
+}
+
+$('#btn-request-code').addEventListener('click', async () => {
+  const email = $('#login-email').value.trim();
+  const errEl = $('#login-error');
+  errEl.hidden = true;
+  if (!email) { errEl.textContent = 'Enter your work email.'; errEl.hidden = false; return; }
+  try {
+    await api('/api/auth/request-code', 'POST', { email });
+    $('#login-email-shown').textContent = email;
+    $('#login-step-email').hidden = true;
+    $('#login-step-code').hidden = false;
+    $('#login-code').focus();
+  } catch (e) { errEl.textContent = e.message; errEl.hidden = false; }
+});
+
+$('#btn-verify-code').addEventListener('click', async () => {
+  const email = $('#login-email').value.trim();
+  const code = $('#login-code').value.trim();
+  const errEl = $('#login-error');
+  errEl.hidden = true;
+  try {
+    const data = await api('/api/auth/verify-code', 'POST', { email, code });
+    localStorage.setItem('lv_token', data.token);
+    localStorage.setItem('lv_viewer', JSON.stringify(data.viewer));
+    await showApp();
+  } catch (e) { errEl.textContent = e.message; errEl.hidden = false; }
+});
+
+$('#btn-back-email').addEventListener('click', () => {
+  $('#login-step-code').hidden = true;
+  $('#login-step-email').hidden = false;
+});
+
+$('#btn-logout').addEventListener('click', async () => {
+  try { await api('/api/auth/logout', 'POST', {}); } catch {}
+  localStorage.removeItem('lv_token');
+  localStorage.removeItem('lv_viewer');
+  location.hash = '';
+  showLogin();
+});
+
+// --- Update popup ----------------------------------------------------
+// Polls GET /api/version every 60s. Baseline = first version seen.
+// When it changes, show "A new version of LeadsVault is available" with
+// "Reload to update" (reloads in place, same session) and "Later"
+// (dismisses only that version).
+let baselineVersion = null;
+let versionTimer = null;
+function startVersionPolling() {
+  if (versionTimer) return;
+  const check = async () => {
+    try {
+      const data = await api('/api/version', 'GET');
+      const v = data.version;
+      if (!baselineVersion) { baselineVersion = v; return; }
+      const dismissed = localStorage.getItem('lv_dismissed_version');
+      if (v && v !== baselineVersion && v !== dismissed) {
+        $('#update-modal').hidden = false;
+      }
+    } catch { /* offline/transient: never wipe the session for this */ }
+  };
+  check();
+  versionTimer = setInterval(check, 60000);
+}
+$('#btn-update-reload').addEventListener('click', () => location.reload());
+$('#btn-update-later').addEventListener('click', async () => {
+  try {
+    const data = await api('/api/version', 'GET');
+    localStorage.setItem('lv_dismissed_version', data.version);
+  } catch {}
+  $('#update-modal').hidden = true;
+});
+
+// --- Router ----------------------------------------------------------
+function currentRoute() {
+  return (location.hash || '#/dashboard').replace('#/', '').split('?')[0] || 'dashboard';
+}
+
+document.querySelectorAll('#nav .nav-item').forEach((btn) => {
+  btn.addEventListener('click', () => { location.hash = '#/' + btn.dataset.route; });
+});
+window.addEventListener('hashchange', route);
+
+$('#global-search').addEventListener('input', (e) => {
+  leadsFilters.search = e.target.value;
+  if (currentRoute() === 'leads') renderLeads();
+});
+
+$('#btn-sync').addEventListener('click', async () => {
+  try {
+    const data = await api('/api/sync', 'POST', {});
+    toast(`Sync done: ${data.inserted} new, ${data.updated} updated, ${data.totalLeads} total.`);
+    route();
+  } catch (e) { toast(e.message); }
+});
+
+$('#btn-add-lead').addEventListener('click', () => openAddLead());
+
+document.querySelectorAll('[data-close]').forEach((btn) => {
+  btn.addEventListener('click', () => { document.getElementById(btn.dataset.close).hidden = true; });
+});
+
+async function route() {
+  if (!viewer()) { showLogin(); return; }
+  const r = currentRoute();
+  document.querySelectorAll('#nav .nav-item').forEach((b) => b.classList.toggle('active', b.dataset.route === r));
+  const view = $('#view');
+  view.innerHTML = '<p class="muted">Loading…</p>';
+  try {
+    if (r === 'dashboard') await renderDashboard(view);
+    else if (r === 'leads') await renderLeads(view);
+    else if (r === 'pipeline') await renderPipeline(view);
+    else if (r === 'contacts') await renderContacts(view);
+    else if (r === 'activities') await renderActivities(view);
+    else if (r === 'calendar') await renderCalendar(view);
+    else if (r === 'reports') await renderReports(view);
+    else if (r === 'team') await renderTeam(view);
+    else if (r === 'settings') await renderSettings(view);
+    else await renderDashboard(view);
+  } catch (e) {
+    if (/Login required/i.test(e.message)) { localStorage.removeItem('lv_token'); localStorage.removeItem('lv_viewer'); showLogin(); return; }
+    view.innerHTML = `<p class="error">${esc(e.message)}</p>`;
+  }
+}
+
+// --- Shared bits -----------------------------------------------------
+function pillFor(tier) {
+  const cls = tier.startsWith('Hot') ? 'hot' : tier === 'Warm' ? 'warm' : tier.startsWith('Cold') ? 'cold' : 'low';
+  return `<span class="pill ${cls}">${esc(tier)}</span>`;
+}
+function fmtDate(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return isNaN(d) ? esc(iso) : d.toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+}
+function selectOptions(list, current) {
+  return list.map((v) => `<option value="${esc(v)}" ${v === current ? 'selected' : ''}>${esc(v)}</option>`).join('');
+}
+
+// --- Dashboard -------------------------------------------------------
+async function renderDashboard(view) {
+  const d = await api('/api/dashboard', 'GET');
+  const k = d.kpis;
+  view.innerHTML = `
+    <h1>Dashboard</h1>
+    <p class="sub">WhatsApp + form leads, 26 Nov 2026 onwards. Last sync: ${d.sync && d.sync.lastSyncAt ? fmtDate(d.sync.lastSyncAt) : 'never'}${d.sync && d.sync.pendingPush ? ' · 2 lead(s) with local edits waiting to push' : ''}</p>
+    <div class="kpi-grid">
+      <div class="kpi"><div class="kpi-num">${k.total}</div><div class="kpi-label">Total leads</div></div>
+      <div class="kpi hot"><div class="kpi-num">${k.hot}</div><div class="kpi-label">Hot</div></div>
+      <div class="kpi"><div class="kpi-num">${k.warm}</div><div class="kpi-label">Warm</div></div>
+      <div class="kpi"><div class="kpi-num">${k.callBooked}</div><div class="kpi-label">Call booked</div></div>
+      <div class="kpi"><div class="kpi-num">${k.feeDiscussed}</div><div class="kpi-label">Fee discussed</div></div>
+      <div class="kpi"><div class="kpi-num">${k.needsHuman}</div><div class="kpi-label">Needs human reply</div></div>
+      <div class="kpi"><div class="kpi-num">${k.unassigned}</div><div class="kpi-label">Unassigned</div></div>
+      <div class="kpi"><div class="kpi-num">${k.followUpsDue}</div><div class="kpi-label">Follow-ups due</div></div>
+      <div class="kpi"><div class="kpi-num">${k.stale}</div><div class="kpi-label">Stale (3d+)</div></div>
+      <div class="kpi"><div class="kpi-num">${k.noResponse}</div><div class="kpi-label">No response yet</div></div>
+      <div class="kpi"><div class="kpi-num">${k.briefsPending}</div><div class="kpi-label">Briefs pending</div></div>
+      <div class="kpi"><div class="kpi-num">${k.won}</div><div class="kpi-label">Won</div></div>
+    </div>
+    <div class="grid-2">
+      <div class="card"><h2>Funnel (lead status)</h2>${d.funnel.map((f) => `<div class="list-item">${esc(f.status)} — <strong>${f.count}</strong></div>`).join('') || '<p class="muted">No leads yet.</p>'}</div>
+      <div class="card"><h2>Sources</h2>${d.sources.map((s) => `<div class="list-item">${esc(s.source)} — <strong>${s.count}</strong></div>`).join('') || '<p class="muted">No leads yet.</p>'}</div>
+    </div>
+    <div class="card"><h2>Hot leads — talk first</h2>${d.hotLeads.map((l) => leadRow(l)).join('') || '<p class="muted">No hot leads right now.</p>'}</div>
+    <div class="grid-2">
+      <div class="card"><h2>Needs human reply</h2>${(d.silentLeads || []).slice(0, 5).map((l) => leadRow(l)).join('') || '<p class="muted">Nothing waiting.</p>'}</div>
+      <div class="card"><h2>Stale leads (3d+)</h2>${d.staleLeads.map((l) => leadRow(l)).join('') || '<p class="muted">Nothing stale.</p>'}</div>
+    </div>`;
+}
+
+function leadRow(l) {
+  return `<div class="list-item row-link" data-lead="${l.id}">
+    <strong>${esc(l.fullName || 'No name')}</strong> · ${esc(l.whatsappNumber)} ${pillFor(l.tier)}
+    <div class="muted">${esc(l.business || 'No business')} · ${esc(l.need || 'Need not shared')} · ${esc(l.aiStatus || '')}</div>
+    ${l.brief ? `<div class="brief"><span class="flag">${esc(l.briefFlag)}</span> — ${esc(l.brief)}</div>` : ''}
+  </div>`;
+}
+
+// --- Leads -----------------------------------------------------------
+async function loadLeads() {
+  const params = new URLSearchParams();
+  if (leadsFilters.search) params.set('search', leadsFilters.search);
+  if (leadsFilters.status) params.set('status', leadsFilters.status);
+  if (leadsFilters.aiStatus) params.set('aiStatus', leadsFilters.aiStatus);
+  if (leadsFilters.source) params.set('source', leadsFilters.source);
+  if (leadsFilters.need) params.set('need', leadsFilters.need);
+  const data = await api('/api/leads?' + params.toString(), 'GET');
+  leadsCache = data.leads;
+  return data.leads;
+}
+
+function filteredLeads() {
+  let list = leadsCache;
+  if (leadsView === 'hot') list = list.filter((l) => l.score >= 80);
+  if (leadsView === 'needs-human') list = list.filter((l) => l.aiStatus === 'Needs human reply');
+  if (leadsView === 'unassigned') list = list.filter((l) => !l.owner);
+  return list;
+}
+
+async function renderLeads(view) {
+  view = view || $('#view');
+  await loadLeads();
+  const list = filteredLeads();
+  const tabs = [['all', 'All'], ['hot', 'Hot'], ['needs-human', 'Needs human reply'], ['unassigned', 'Unassigned']];
+  view.innerHTML = `
+    <h1>Leads</h1>
+    <p class="sub">${list.length} leads shown · ${leadsCache.length} total</p>
+    <div class="view-tabs">
+      ${tabs.map(([v, label]) => `<button class="view-tab ${leadsView === v ? 'active' : ''}" data-view="${v}">${label}</button>`).join('')}
+      <button class="view-tab" data-mode="table" style="${leadsMode === 'table' ? 'background:#0d7a3d;color:#fff;border-color:#0d7a3d;' : ''}">Table</button>
+      <button class="view-tab" data-mode="kanban" style="${leadsMode === 'kanban' ? 'background:#0d7a3d;color:#fff;border-color:#0d7a3d;' : ''}">Kanban</button>
+    </div>
+    <div class="filters">
+      <select id="f-status"><option value="">All statuses</option>${selectOptions(LEAD_STATUSES, leadsFilters.status)}</select>
+      <select id="f-ai"><option value="">All AI statuses</option>${selectOptions(AI_STATUSES, leadsFilters.aiStatus)}</select>
+      <select id="f-source"><option value="">All sources</option>${selectOptions(SOURCES, leadsFilters.source)}</select>
+      <select id="f-need"><option value="">All needs</option>${selectOptions(NEEDS, leadsFilters.need)}</select>
+    </div>
+    <div id="leads-body"></div>`;
+  view.querySelectorAll('[data-view]').forEach((b) => b.addEventListener('click', () => { leadsView = b.dataset.view; renderLeads(); }));
+  view.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', () => { leadsMode = b.dataset.mode; renderLeads(); }));
+  const bindFilter = (id, key) => { const el = view.querySelector(id); el.addEventListener('change', () => { leadsFilters[key] = el.value; renderLeads(); }); };
+  bindFilter('#f-status', 'status'); bindFilter('#f-ai', 'aiStatus'); bindFilter('#f-source', 'source'); bindFilter('#f-need', 'need');
+  const body = view.querySelector('#leads-body');
+  if (leadsMode === 'table') {
+    body.innerHTML = `<div class="card"><table>
+      <thead><tr><th>Name</th><th>Number</th><th>Business</th><th>Need</th><th>AI status</th><th>Score</th><th>Tier</th><th>Status</th><th>Owner</th><th>Next follow-up</th></tr></thead>
+      <tbody>${list.map((l) => `<tr class="row-link" data-lead="${l.id}">
+        <td><strong>${esc(l.fullName || '—')}</strong></td><td>${esc(l.whatsappNumber)}</td><td>${esc(l.business || '—')}</td>
+        <td>${esc(l.need || '—')}</td><td>${esc(l.aiStatus || '—')}</td><td>${l.score}</td><td>${pillFor(l.tier)}</td>
+        <td>${esc(l.leadStatus)}</td><td>${esc(l.owner || '—')}</td><td>${l.nextFollowUp ? esc(l.nextFollowUp.slice(0, 10)) : '—'}</td></tr>`).join('')}</tbody>
+    </table>${list.length === 0 ? '<p class="muted">No leads match.</p>' : ''}</div>`;
+  } else {
+    const cols = {};
+    for (const s of LEAD_STATUSES) cols[s] = [];
+    for (const l of list) (cols[l.leadStatus] || (cols[l.leadStatus] = [])).push(l);
+    body.innerHTML = `<div class="kanban">${Object.entries(cols).map(([stage, items]) => `
+      <div class="kanban-col"><h3>${esc(stage)} (${items.length})</h3>
+      ${items.map((l) => `<div class="kanban-card row-link" data-lead="${l.id}">
+        <div class="name">${esc(l.fullName || 'No name')}</div>
+        <div class="meta">${esc(l.whatsappNumber)} · ${l.score} · ${esc(l.aiStatus || '')}</div>
+        <select data-move="${l.id}" onclick="event.stopPropagation()">${selectOptions(LEAD_STATUSES, l.leadStatus)}</select>
+      </div>`).join('')}</div>`).join('')}</div>`;
+    body.querySelectorAll('[data-move]').forEach((sel) => sel.addEventListener('change', async () => {
+      try { await api(`/api/leads/${sel.dataset.move}`, 'PATCH', { leadStatus: sel.value }); toast('Status updated.'); renderLeads(); }
+      catch (e) { toast(e.message); }
+    }));
+  }
+  view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
+}
+
+function fieldRow(label, inner) {
+  return `<div><label>${label}</label>${inner}</div>`;
+}
+
+async function openLead(id) {
+  const data = await api(`/api/leads/${id}`, 'GET');
+  const l = data.lead;
+  $('#lead-modal-title').textContent = `${l.fullName || 'No name'} · ${l.whatsappNumber}`;
+  const team = viewer() && (viewer().role === 'Admin' || viewer().role === 'Manager')
+    ? await api('/api/team', 'GET').catch(() => ({ members: [] }))
+    : { members: [] };
+  const ownerOptions = ['<option value="">Unassigned</option>'].concat(team.members.map((m) => `<option value="${esc(m.name)}" ${m.name === l.owner ? 'selected' : ''}>${esc(m.name)}</option>`)).join('');
+  $('#lead-modal-body').innerHTML = `
+    <div class="brief"><span class="flag">${esc(l.briefFlag)}</span> — ${esc(l.brief || 'Brief pending.')}</div>
+    <div class="form-grid">
+      ${fieldRow('Full name', `<input id="lm-name" value="${esc(l.fullName)}">`)}
+      ${fieldRow('Business', `<input id="lm-business" value="${esc(l.business)}">`)}
+      ${fieldRow('Source', `<select id="lm-source">${selectOptions(SOURCES, l.source)}</select>`)}
+      ${fieldRow('Need', `<select id="lm-need">${selectOptions(NEEDS, l.need)}</select>`)}
+      ${fieldRow('AI status', `<select id="lm-ai">${selectOptions(AI_STATUSES, l.aiStatus)}</select>`)}
+      ${fieldRow('Lead status', `<select id="lm-status">${selectOptions(LEAD_STATUSES, l.leadStatus)}</select>`)}
+      ${fieldRow('Reason', `<select id="lm-reason"><option value="">—</option>${selectOptions(REASONS, l.reason)}</select>`)}
+      ${fieldRow('Owner', `<select id="lm-owner">${ownerOptions}</select>`)}
+      ${fieldRow('Next action', `<select id="lm-action"><option value="">—</option>${selectOptions(NEXT_ACTIONS, l.nextAction)}</select>`)}
+      ${fieldRow('Action due', `<input id="lm-actiondue" type="date" value="${esc((l.actionDue || '').slice(0, 10))}">`)}
+      ${fieldRow('Next follow-up', `<input id="lm-followup" type="date" value="${esc((l.nextFollowUp || '').slice(0, 10))}">`)}
+      ${fieldRow('Deal stage', `<select id="lm-stage">${selectOptions(DEAL_STAGES, l.dealStage)}</select>`)}
+      ${fieldRow('Deal value (₹)', `<input id="lm-value" type="number" min="0" value="${l.dealValue || 0}">`)}
+      ${fieldRow('Contact attempts', `<input id="lm-attempts" type="number" min="0" value="${l.contactAttempts || 0}">`)}
+      <div class="full">${fieldRow('Last AI message', `<textarea id="lm-msg" rows="3">${esc(l.lastAiMessage)}</textarea>`)}</div>
+      <div class="full">${fieldRow('Notes', `<textarea id="lm-notes" rows="3">${esc(l.notes)}</textarea>`)}</div>
+    </div>
+    <p class="muted">Score ${l.score} · ${esc(l.tier)} · First contact ${fmtDate(l.firstContactAt)} · Last activity ${fmtDate(l.lastActivityAt)} · Sheet row ${l.sheetRow || '—'}${l.pendingPush ? ' · <strong>Has local edits waiting to push</strong>' : ''}</p>
+    <div class="modal-actions">
+      <button id="lm-save" class="btn-primary">Save</button>
+      <button id="lm-brief" class="btn-secondary">Regenerate brief</button>
+      ${viewer() && viewer().role === 'Admin' ? '<button id="lm-delete" class="btn-danger">Delete lead</button>' : ''}
+    </div>`;
+  $('#lead-modal').hidden = false;
+  $('#lm-save').addEventListener('click', async () => {
+    try {
+      await api(`/api/leads/${id}`, 'PATCH', {
+        fullName: $('#lm-name').value, business: $('#lm-business').value,
+        source: $('#lm-source').value, need: $('#lm-need').value, aiStatus: $('#lm-ai').value,
+        leadStatus: $('#lm-status').value, reason: $('#lm-reason').value, owner: $('#lm-owner').value,
+        nextAction: $('#lm-action').value, actionDue: $('#lm-actiondue').value, nextFollowUp: $('#lm-followup').value,
+        dealStage: $('#lm-stage').value, dealValue: Number($('#lm-value').value) || 0,
+        contactAttempts: Number($('#lm-attempts').value) || 0,
+        lastAiMessage: $('#lm-msg').value, notes: $('#lm-notes').value,
+      });
+      toast('Lead saved.');
+      $('#lead-modal').hidden = true;
+      route();
+    } catch (e) { toast(e.message); }
+  });
+  $('#lm-brief').addEventListener('click', async () => {
+    try { await api(`/api/leads/${id}/brief`, 'POST', {}); toast('Brief regenerated.'); openLead(id); } catch (e) { toast(e.message); }
+  });
+  const del = $('#lm-delete');
+  if (del) del.addEventListener('click', async () => {
+    if (!confirm('Delete this lead? This cannot be undone.')) return;
+    try { await api(`/api/leads/${id}`, 'DELETE'); toast('Lead deleted.'); $('#lead-modal').hidden = true; route(); } catch (e) { toast(e.message); }
+  });
+}
+
+function openAddLead() {
+  const form = $('#add-lead-form');
+  form.innerHTML = `
+    ${fieldRow('Full name', '<input name="fullName">')}
+    ${fieldRow('WhatsApp number', '<input name="whatsappNumber" placeholder="+91..." required>')}
+    ${fieldRow('Business', '<input name="business">')}
+    ${fieldRow('Source', `<select name="source">${selectOptions(SOURCES, 'WhatsApp inbound')}</select>`)}
+    ${fieldRow('Need', `<select name="need">${selectOptions(NEEDS, 'Performance marketing')}</select>`)}
+    ${fieldRow('AI status', `<select name="aiStatus">${selectOptions(AI_STATUSES, 'AI responding')}</select>`)}
+    <div class="full"><button type="submit" class="btn-primary">Add lead</button></div>`;
+  $('#add-lead-modal').hidden = false;
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const body = Object.fromEntries(fd.entries());
+    try {
+      await api('/api/leads', 'POST', body);
+      toast('Lead added.');
+      $('#add-lead-modal').hidden = true;
+      route();
+    } catch (err) { toast(err.message); }
+  };
+}
+
+// --- Pipeline --------------------------------------------------------
+async function renderPipeline(view) {
+  const data = await api('/api/pipeline', 'GET');
+  const total = Object.values(data.stages).reduce((a, b) => a + b.length, 0);
+  const value = Object.values(data.stages).flat().reduce((a, l) => a + (l.dealValue || 0), 0);
+  view.innerHTML = `
+    <h1>Pipeline</h1>
+    <p class="sub">${total} deals · ₹${value.toLocaleString('en-IN')} total value. Move a lead by changing its stage on the card.</p>
+    <div class="kanban">${DEAL_STAGES.map((stage) => {
+      const items = data.stages[stage] || [];
+      return `<div class="kanban-col"><h3>${esc(stage)} (${items.length})</h3>
+      ${items.map((l) => `<div class="kanban-card row-link" data-lead="${l.id}">
+        <div class="name">${esc(l.fullName || 'No name')}</div>
+        <div class="meta">${esc(l.whatsappNumber)} · ₹${(l.dealValue || 0).toLocaleString('en-IN')} · ${l.score} pts</div>
+        <select data-stage="${l.id}" onclick="event.stopPropagation()">${selectOptions(DEAL_STAGES, l.dealStage)}</select>
+      </div>`).join('')}</div>`;
+    }).join('')}</div>`;
+  view.querySelectorAll('[data-stage]').forEach((sel) => sel.addEventListener('change', async () => {
+    try { await api(`/api/leads/${sel.dataset.stage}`, 'PATCH', { dealStage: sel.value }); toast('Deal moved.'); renderPipeline(view); }
+    catch (e) { toast(e.message); }
+  }));
+  view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
+}
+
+// --- Contacts --------------------------------------------------------
+async function renderContacts(view) {
+  const data = await api('/api/contacts', 'GET');
+  view.innerHTML = `<h1>Contacts</h1><p class="sub">Grouped by business.</p>` +
+    data.contacts.map((g) => `<div class="card"><h2>${esc(g.business)} (${g.leads.length})</h2>
+      ${g.leads.map((l) => leadRow(l)).join('')}</div>`).join('');
+  view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
+}
+
+// --- Activities ------------------------------------------------------
+async function renderActivities(view) {
+  const [acts, leads] = await Promise.all([api('/api/activities', 'GET'), loadLeads()]);
+  const byId = Object.fromEntries(leads.map((l) => [l.id, l]));
+  const open = acts.activities.filter((a) => !a.done);
+  const done = acts.activities.filter((a) => a.done);
+  const item = (a) => {
+    const lead = byId[a.lead_id];
+    return `<div class="check ${a.done ? 'done' : ''}">
+      <input type="checkbox" data-act="${a.id}" ${a.done ? 'checked' : ''} style="width:auto;margin-top:3px;">
+      <div><strong>${esc(a.title)}</strong> <span class="pill">${esc(a.type)}</span>
+      <div class="muted">${lead ? esc(lead.fullName || lead.whatsappNumber) + ' · ' : ''}${a.due_date ? 'Due ' + esc(a.due_date.slice(0, 10)) : 'No due date'}${a.notes ? ' · ' + esc(a.notes) : ''}</div></div>
+      <button class="btn-link" data-del-act="${a.id}" style="margin-left:auto;">Delete</button>
+    </div>`;
+  };
+  view.innerHTML = `<h1>Activities</h1><p class="sub">Tasks, calls and follow-ups.</p>
+    <div class="card"><h2>Add activity</h2>
+      <div class="form-grid">
+        <div>${fieldRow('Title', '<input id="act-title" placeholder="Call Kate about the discovery call">')}</div>
+        <div>${fieldRow('Type', `<select id="act-type"><option value="task">Task</option><option value="call">Call</option><option value="follow-up">Follow-up</option></select>`)}</div>
+        <div>${fieldRow('Lead', `<select id="act-lead"><option value="">—</option>${leads.map((l) => `<option value="${l.id}">${esc(l.fullName || l.whatsappNumber)}</option>`).join('')}</select>`)}</div>
+        <div>${fieldRow('Due date', '<input id="act-due" type="date">')}</div>
+        <div class="full">${fieldRow('Notes', '<input id="act-notes">')}</div>
+      </div>
+      <button id="act-add" class="btn-primary" style="width:auto;">Add activity</button>
+    </div>
+    <div class="card"><h2>Open (${open.length})</h2>${open.map(item).join('') || '<p class="muted">Nothing open.</p>'}</div>
+    <div class="card"><h2>Done (${done.length})</h2>${done.map(item).join('') || '<p class="muted">Nothing done yet.</p>'}</div>`;
+  $('#act-add').addEventListener('click', async () => {
+    const title = $('#act-title').value.trim();
+    if (!title) { toast('Title is required.'); return; }
+    try {
+      await api('/api/activities', 'POST', { title, type: $('#act-type').value, lead_id: $('#act-lead').value || null, due_date: $('#act-due').value, notes: $('#act-notes').value });
+      toast('Activity added.'); renderActivities(view);
+    } catch (e) { toast(e.message); }
+  });
+  view.querySelectorAll('[data-act]').forEach((cb) => cb.addEventListener('change', async () => {
+    try { await api(`/api/activities/${cb.dataset.act}/done`, 'PATCH', { done: cb.checked }); renderActivities(view); } catch (e) { toast(e.message); }
+  }));
+  view.querySelectorAll('[data-del-act]').forEach((b) => b.addEventListener('click', async () => {
+    try { await api(`/api/activities/${b.dataset.delAct}`, 'DELETE'); renderActivities(view); } catch (e) { toast(e.message); }
+  }));
+}
+
+// --- Calendar --------------------------------------------------------
+async function renderCalendar(view) {
+  const month = new Date().toISOString().slice(0, 7);
+  const data = await api(`/api/calendar?month=${month}`, 'GET');
+  const days = Object.keys(data.days).sort();
+  view.innerHTML = `<h1>Calendar — ${month}</h1><p class="sub">Follow-ups and activities by due date.</p>
+    ${days.length === 0 ? '<div class="card"><p class="muted">Nothing scheduled this month.</p></div>' : ''}
+    ${days.map((d) => `<div class="card"><h2>${esc(d)}</h2>${data.days[d].map((ev) => {
+      if (ev.lead) return `<div class="list-item row-link" data-lead="${ev.lead.id}">Follow-up — <strong>${esc(ev.lead.fullName || ev.lead.whatsappNumber)}</strong> · ${esc(ev.lead.aiStatus || '')}</div>`;
+      return `<div class="list-item">${esc(ev.type)} — <strong>${esc(ev.activity.title)}</strong>${ev.activity.due_date ? ' · ' + esc(ev.activity.due_date.slice(0, 10)) : ''}</div>`;
+    }).join('')}</div>`).join('')}`;
+  view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
+}
+
+// --- Reports ---------------------------------------------------------
+async function renderReports(view) {
+  const r = await api('/api/reports', 'GET');
+  const section = (title, items) => `<div class="card"><h2>${title}</h2>${items.map((i) => `<div class="list-item">${esc(i.label)} — <strong>${i.count}</strong></div>`).join('') || '<p class="muted">No data.</p>'}</div>`;
+  view.innerHTML = `<h1>Reports</h1><p class="sub">Campaign window: 26 Nov 2026 onwards.</p>
+    <div class="grid-2">
+      ${section('By source', r.bySource)}
+      ${section('By need', r.byNeed)}
+      ${section('By AI status', r.byAiStatus)}
+      ${section('By lead status', r.byStatus)}
+      ${section('By brief flag', r.byBriefFlag)}
+      ${section('By deal stage', r.byDealStage)}
+    </div>`;
+}
+
+// --- Team ------------------------------------------------------------
+async function renderTeam(view) {
+  const data = await api('/api/team', 'GET');
+  view.innerHTML = `<h1>Team</h1><p class="sub">Only the admin sees this. Closers log in with their email + code and see only their own assigned leads.</p>
+    <div class="card"><h2>Add team member</h2>
+      <div class="form-grid">
+        <div>${fieldRow('Name', '<input id="tm-name">')}</div>
+        <div>${fieldRow('Email', '<input id="tm-email" type="email">')}</div>
+        <div>${fieldRow('Role', `<select id="tm-role">${selectOptions(ROLES, 'Closer')}</select>`)}</div>
+        <div>${fieldRow('Department', '<input id="tm-dept" placeholder="e.g. Closing">')}</div>
+      </div>
+      <button id="tm-add" class="btn-primary" style="width:auto;">Add member</button>
+    </div>
+    <div class="card"><h2>Members (${data.members.length})</h2>
+      ${data.members.map((m) => `<div class="list-item">
+        <strong>${esc(m.name)}</strong> · ${esc(m.email)} · ${esc(m.role)} · ${esc(m.department || '—')} · ${m.active ? 'Active' : 'Inactive'}
+        <span style="float:right">
+          <button class="btn-link" data-toggle-member="${m.id}">${m.active ? 'Deactivate' : 'Activate'}</button>
+          <button class="btn-link" data-del-member="${m.id}" style="color:var(--red);">Remove</button>
+        </span>
+      </div>`).join('') || '<p class="muted">No team members yet. Add your first closer above.</p>'}
+    </div>`;
+  $('#tm-add').addEventListener('click', async () => {
+    const name = $('#tm-name').value.trim();
+    const email = $('#tm-email').value.trim();
+    if (!name || !email) { toast('Name and email are required.'); return; }
+    try {
+      await api('/api/team', 'POST', { name, email, role: $('#tm-role').value, department: $('#tm-dept').value });
+      toast('Member added. They can now log in with their email + code.');
+      renderTeam(view);
+    } catch (e) { toast(e.message); }
+  });
+  view.querySelectorAll('[data-toggle-member]').forEach((b) => b.addEventListener('click', async () => {
+    const m = data.members.find((x) => x.id === Number(b.dataset.toggleMember));
+    try { await api(`/api/team/${m.id}`, 'PATCH', { active: !m.active }); renderTeam(view); } catch (e) { toast(e.message); }
+  }));
+  view.querySelectorAll('[data-del-member]').forEach((b) => b.addEventListener('click', async () => {
+    if (!confirm('Remove this team member? Their assigned leads stay in LeadsVault.')) return;
+    try { await api(`/api/team/${b.dataset.delMember}`, 'DELETE'); renderTeam(view); } catch (e) { toast(e.message); }
+  }));
+}
+
+// --- Settings --------------------------------------------------------
+async function renderSettings(view) {
+  const [sync, dq] = await Promise.all([api('/api/sync-status', 'GET'), api('/api/data-quality', 'GET')]);
+  view.innerHTML = `<h1>Settings</h1><p class="sub">Sync status and data quality.</p>
+    <div class="card"><h2>Sheet sync</h2>
+      <p>Spreadsheet: <strong>${esc(sync.spreadsheetId || 'not configured')}</strong></p>
+      <p>Last sync: <strong>${sync.lastSyncAt ? fmtDate(sync.lastSyncAt) : 'never'}</strong></p>
+      <p class="muted">${esc(sync.note || '')}</p>
+      <p>Pending push: <strong>${sync.pendingPush}</strong> · Rows synced: <strong>${sync.rowsSynced}</strong> · Total leads: <strong>${sync.totalLeads}</strong></p>
+      <div class="modal-actions">
+        <button id="set-sync" class="btn-primary" style="width:auto;">Sync now</button>
+        <button id="set-push" class="btn-secondary">Push pending edits to sheet</button>
+        <button id="set-briefs" class="btn-secondary">Regenerate all briefs</button>
+      </div>
+    </div>
+    <div class="card"><h2>Data quality</h2>
+      <p>Duplicate numbers: <strong>${dq.duplicateGroups.length}</strong>${dq.duplicateGroups.length ? ' — ' + dq.duplicateGroups.map((g) => `${esc(g.number)} ×${g.count}`).join(', ') : ''}</p>
+      <p>Missing business: <strong>${dq.missingBusiness}</strong> · Missing need: <strong>${dq.missingNeed}</strong> · Missing first contact: <strong>${dq.missingFirstContact}</strong></p>
+      <p>Open without owner: <strong>${dq.openWithoutOwner}</strong> · Briefs pending: <strong>${dq.briefsPending}</strong></p>
+    </div>
+    <div class="card"><h2>About</h2><p class="muted">LeadsVault — WhatsApp + form leads, 26 Nov 2026 onwards. The Google Sheet is canonical for lead data.</p></div>`;
+  $('#set-sync').addEventListener('click', async () => {
+    try { const d = await api('/api/sync', 'POST', {}); toast(`Sync done: ${d.inserted} new, ${d.updated} updated.`); renderSettings(view); } catch (e) { toast(e.message); }
+  });
+  $('#set-push').addEventListener('click', async () => {
+    try { const d = await api('/api/push', 'POST', {}); toast(`Pushed ${d.pushed}, skipped ${d.skipped}.`); renderSettings(view); } catch (e) { toast(e.message); }
+  });
+  $('#set-briefs').addEventListener('click', async () => {
+    try { const d = await api('/api/briefs/generate', 'POST', {}); toast(`Generated ${d.generated} briefs.`); } catch (e) { toast(e.message); }
+  });
+}
+
+// --- Boot ------------------------------------------------------------
+(async () => {
+  if (!API || API.includes('REPLACE-WITH')) {
+    document.body.innerHTML = '<p style="padding:40px;font-family:sans-serif;">LeadsVault is not configured yet: set the Worker URL in <code>config.js</code> (API_BASE_URL).</p>';
+    return;
+  }
+  if (token()) {
+    try {
+      const me = await api('/api/auth/me', 'GET');
+      localStorage.setItem('lv_viewer', JSON.stringify({ email: me.viewer.email, role: me.viewer.role, name: me.viewer.name, memberId: me.viewer.memberId }));
+      await showApp();
+      return;
+    } catch { localStorage.removeItem('lv_token'); localStorage.removeItem('lv_viewer'); }
+  }
+  showLogin();
+})();

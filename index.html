@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LeadsVault</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <!-- Login screen -->
+  <section id="login-view" class="login-view" hidden>
+    <div class="login-card">
+      <div class="login-logo">LeadsVault</div>
+      <p class="login-sub">Your leads, in one vault.</p>
+      <div id="login-step-email">
+        <label for="login-email">Work email</label>
+        <input id="login-email" type="email" placeholder="you@company.com" autocomplete="email">
+        <button id="btn-request-code" class="btn-primary">Send login code</button>
+      </div>
+      <div id="login-step-code" hidden>
+        <p class="login-hint">We sent a 6-digit code to <strong id="login-email-shown"></strong>. It expires in 10 minutes.</p>
+        <label for="login-code">Login code</label>
+        <input id="login-code" type="text" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code">
+        <button id="btn-verify-code" class="btn-primary">Log in</button>
+        <button id="btn-back-email" class="btn-link">Use a different email</button>
+      </div>
+      <p id="login-error" class="error" hidden></p>
+    </div>
+  </section>
+
+  <!-- App shell -->
+  <section id="main-view" hidden>
+    <aside class="sidebar">
+      <div class="brand">LeadsVault</div>
+      <nav id="nav">
+        <button data-route="dashboard" class="nav-item active">Dashboard</button>
+        <button data-route="leads" class="nav-item">Leads</button>
+        <button data-route="pipeline" class="nav-item">Pipeline</button>
+        <button data-route="contacts" class="nav-item">Contacts</button>
+        <button data-route="activities" class="nav-item">Activities</button>
+        <button data-route="calendar" class="nav-item">Calendar</button>
+        <button data-route="reports" class="nav-item">Reports</button>
+        <button data-route="team" class="nav-item" data-admin-only>Team</button>
+        <button data-route="settings" class="nav-item" data-admin-only>Settings</button>
+      </nav>
+      <div class="sidebar-foot">
+        <span id="viewer-info"></span>
+        <button id="btn-logout" class="btn-link">Log out</button>
+      </div>
+    </aside>
+    <main class="content">
+      <header class="topbar">
+        <input id="global-search" type="search" placeholder="Search leads by name, number or business…">
+        <button id="btn-sync" class="btn-secondary" title="Pull the latest leads from the Google Sheet">Sync sheet</button>
+        <button id="btn-add-lead" class="btn-primary">+ Add lead</button>
+      </header>
+      <div id="view"></div>
+    </main>
+  </section>
+</div>
+
+<!-- Lead detail modal -->
+<div id="lead-modal" class="modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="lead-modal-title">Lead</h2>
+      <button class="modal-close" data-close="lead-modal">×</button>
+    </div>
+    <div id="lead-modal-body"></div>
+  </div>
+</div>
+
+<!-- Add lead modal -->
+<div id="add-lead-modal" class="modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2>Add lead</h2>
+      <button class="modal-close" data-close="add-lead-modal">×</button>
+    </div>
+    <form id="add-lead-form" class="form-grid"></form>
+  </div>
+</div>
+
+<!-- Update popup -->
+<div id="update-modal" class="modal" hidden>
+  <div class="modal-card modal-small">
+    <h2>A new version of LeadsVault is available</h2>
+    <p>Reload to get the latest version. You will stay logged in.</p>
+    <div class="modal-actions">
+      <button id="btn-update-reload" class="btn-primary">Reload to update</button>
+      <button id="btn-update-later" class="btn-secondary">Later</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast" hidden></div>
+
+<script src="config.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
