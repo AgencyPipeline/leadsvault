@@ -12,6 +12,7 @@ const REASONS = ['Budget', 'No budget', 'Not ready', 'Wrong audience', 'Spam/tes
 const NEXT_ACTIONS = ['Call', 'WhatsApp message', 'Send proposal', 'Book discovery call', 'Follow up', 'Send trial details', 'Mark qualified', 'Mark lost', 'Other'];
 const DEAL_STAGES = ['New', 'Contacted', 'Discovery call', 'Proposal', 'Negotiation', 'Won', 'Lost'];
 const ROLES = ['Admin', 'Manager', 'Closer'];
+const DEPARTMENTS = ['Closing', 'Pre-qualification', 'Operations', 'Management'];
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -137,6 +138,7 @@ async function route() {
   try {
     if (r === 'dashboard') await renderDashboard(view);
     else if (r === 'leads') await renderLeads(view);
+    else if (r === 'briefing') await renderBriefing(view);
     else if (r === 'pipeline') await renderPipeline(view);
     else if (r === 'contacts') await renderContacts(view);
     else if (r === 'activities') await renderActivities(view);
@@ -161,6 +163,24 @@ function fmtDate(iso) {
   const d = new Date(iso);
   return isNaN(d) ? esc(iso) : d.toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
 }
+function daysSince(iso) {
+  if (!iso) return 999;
+  return Math.floor((Date.now() - new Date(iso).getTime()) / 86400000);
+}
+function firstNameOf(l) {
+  return (l.fullName || '').trim().split(/\s+/)[0] || 'this lead';
+}
+// Talk track for the Team Briefing view — mirrors the server brief
+// logic (worker/src/scoring.js generateBrief) so no schema change or
+// extra endpoint is needed.
+function talkTrackFor(l) {
+  const name = firstNameOf(l);
+  if (l.briefFlag === 'No response yet') return `Open with a short re-engagement to ${name}, ask what they need help with, then push to book the discovery call.`;
+  if (l.briefFlag === 'Low info') return `Open by asking ${name} what their business does and what outcome they want, then push to book the discovery call.`;
+  if (l.aiStatus === 'Fee discussed') return `Pick up the fee conversation with ${name}, confirm budget and timeline early, then push to book the discovery call.`;
+  if (l.aiStatus === 'Call booked') return `Confirm the call slot with ${name}, then run the discovery call and map their funnel.`;
+  return `Open on what ${name} said they need, confirm budget and timeline early, and push to book the discovery call.`;
+}
 function selectOptions(list, current) {
   return list.map((v) => `<option value="${esc(v)}" ${v === current ? 'selected' : ''}>${esc(v)}</option>`).join('');
 }
@@ -169,22 +189,37 @@ function selectOptions(list, current) {
 async function renderDashboard(view) {
   const d = await api('/api/dashboard', 'GET');
   const k = d.kpis;
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const dueHtml = (d.dueLeads || []).map((l) => {
+    const dueDay = (l.nextFollowUp || '').slice(0, 10);
+    const overdue = dueDay && dueDay < todayStr;
+    return `<div class="list-item row-link" data-lead="${l.id}">
+      <strong>${esc(l.fullName || 'No name')}</strong> · ${esc(l.whatsappNumber)}
+      <span class="pill ${overdue ? 'red' : ''}">${overdue ? 'Overdue' : 'Due today'}</span>
+      <div class="muted">Follow-up ${esc(dueDay)} · ${esc(l.aiStatus || '')}</div>
+    </div>`;
+  }).join('') || '<p class="muted">Nothing due.</p>';
+  const unschedHtml = (d.unscheduledLeads || []).map((l) => leadRow(l)).join('') || '<p class="muted">Everyone has a follow-up set.</p>';
   view.innerHTML = `
     <h1>Dashboard</h1>
-    <p class="sub">WhatsApp + form leads, 26 Nov 2026 onwards. Last sync: ${d.sync && d.sync.lastSyncAt ? fmtDate(d.sync.lastSyncAt) : 'never'}${d.sync && d.sync.pendingPush ? ' · 2 lead(s) with local edits waiting to push' : ''}</p>
+    <p class="sub">WhatsApp + form leads, 26 Nov 2026 onwards. Last sync: ${d.sync && d.sync.lastSyncAt ? fmtDate(d.sync.lastSyncAt) : 'never'}${d.sync && d.sync.pendingPush ? ` · ${d.sync.pendingPush} lead(s) with local edits waiting to push` : ''} · Tap a number to open those leads.</p>
     <div class="kpi-grid">
-      <div class="kpi"><div class="kpi-num">${k.total}</div><div class="kpi-label">Total leads</div></div>
-      <div class="kpi hot"><div class="kpi-num">${k.hot}</div><div class="kpi-label">Hot</div></div>
-      <div class="kpi"><div class="kpi-num">${k.warm}</div><div class="kpi-label">Warm</div></div>
-      <div class="kpi"><div class="kpi-num">${k.callBooked}</div><div class="kpi-label">Call booked</div></div>
-      <div class="kpi"><div class="kpi-num">${k.feeDiscussed}</div><div class="kpi-label">Fee discussed</div></div>
-      <div class="kpi"><div class="kpi-num">${k.needsHuman}</div><div class="kpi-label">Needs human reply</div></div>
-      <div class="kpi"><div class="kpi-num">${k.unassigned}</div><div class="kpi-label">Unassigned</div></div>
-      <div class="kpi"><div class="kpi-num">${k.followUpsDue}</div><div class="kpi-label">Follow-ups due</div></div>
-      <div class="kpi"><div class="kpi-num">${k.stale}</div><div class="kpi-label">Stale (3d+)</div></div>
-      <div class="kpi"><div class="kpi-num">${k.noResponse}</div><div class="kpi-label">No response yet</div></div>
-      <div class="kpi"><div class="kpi-num">${k.briefsPending}</div><div class="kpi-label">Briefs pending</div></div>
-      <div class="kpi"><div class="kpi-num">${k.won}</div><div class="kpi-label">Won</div></div>
+      <div class="kpi" data-kpi="total"><div class="kpi-num">${k.total}</div><div class="kpi-label">Total leads</div></div>
+      <div class="kpi hot" data-kpi="hot"><div class="kpi-num">${k.hot}</div><div class="kpi-label">Hot</div></div>
+      <div class="kpi" data-kpi="warm"><div class="kpi-num">${k.warm}</div><div class="kpi-label">Warm</div></div>
+      <div class="kpi" data-kpi="callBooked"><div class="kpi-num">${k.callBooked}</div><div class="kpi-label">Call booked</div></div>
+      <div class="kpi" data-kpi="feeDiscussed"><div class="kpi-num">${k.feeDiscussed}</div><div class="kpi-label">Fee discussed</div></div>
+      <div class="kpi" data-kpi="needsHuman"><div class="kpi-num">${k.needsHuman}</div><div class="kpi-label">Needs human reply</div></div>
+      <div class="kpi" data-kpi="unassigned"><div class="kpi-num">${k.unassigned}</div><div class="kpi-label">Unassigned</div></div>
+      <div class="kpi" data-kpi="followUpsDue"><div class="kpi-num">${k.followUpsDue}</div><div class="kpi-label">Follow-ups due</div></div>
+      <div class="kpi" data-kpi="stale"><div class="kpi-num">${k.stale}</div><div class="kpi-label">Stale (3d+)</div></div>
+      <div class="kpi" data-kpi="noResponse"><div class="kpi-num">${k.noResponse}</div><div class="kpi-label">No response yet</div></div>
+      <div class="kpi" data-kpi="briefsPending"><div class="kpi-num">${k.briefsPending}</div><div class="kpi-label">Briefs pending</div></div>
+      <div class="kpi" data-kpi="won"><div class="kpi-num">${k.won}</div><div class="kpi-label">Won</div></div>
+    </div>
+    <div class="grid-2">
+      <div class="card"><h2>Follow-ups due (${(d.dueLeads || []).length})</h2>${dueHtml}</div>
+      <div class="card"><h2>No follow-up set (${(d.unscheduledLeads || []).length})</h2>${unschedHtml}</div>
     </div>
     <div class="grid-2">
       <div class="card"><h2>Funnel (lead status)</h2>${d.funnel.map((f) => `<div class="list-item">${esc(f.status)} — <strong>${f.count}</strong></div>`).join('') || '<p class="muted">No leads yet.</p>'}</div>
@@ -195,6 +230,29 @@ async function renderDashboard(view) {
       <div class="card"><h2>Needs human reply</h2>${(d.silentLeads || []).slice(0, 5).map((l) => leadRow(l)).join('') || '<p class="muted">Nothing waiting.</p>'}</div>
       <div class="card"><h2>Stale leads (3d+)</h2>${d.staleLeads.map((l) => leadRow(l)).join('') || '<p class="muted">Nothing stale.</p>'}</div>
     </div>`;
+  // KPI cards open the exactly-filtered Leads view.
+  const kpiTarget = {
+    total: { view: 'all' },
+    hot: { view: 'hot' },
+    warm: { view: 'warm' },
+    callBooked: { view: 'all', aiStatus: 'Call booked' },
+    feeDiscussed: { view: 'all', aiStatus: 'Fee discussed' },
+    needsHuman: { view: 'needs-human' },
+    unassigned: { view: 'unassigned' },
+    followUpsDue: { view: 'due' },
+    stale: { view: 'stale' },
+    noResponse: { view: 'no-response' },
+    briefsPending: { view: 'briefs-pending' },
+    won: { view: 'won' },
+  };
+  view.querySelectorAll('[data-kpi]').forEach((el) => el.addEventListener('click', () => {
+    const t = kpiTarget[el.dataset.kpi];
+    if (!t) return;
+    goToLeads(t.view, t.aiStatus ? { aiStatus: t.aiStatus } : undefined);
+  }));
+  // Lead rows on the dashboard open the lead — previously these looked
+  // clickable (row-link) but had no handler at all.
+  view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
 }
 
 function leadRow(l) {
@@ -220,24 +278,39 @@ async function loadLeads() {
 
 function filteredLeads() {
   let list = leadsCache;
+  const today = new Date().toISOString().slice(0, 10);
   if (leadsView === 'hot') list = list.filter((l) => l.score >= 80);
-  if (leadsView === 'needs-human') list = list.filter((l) => l.aiStatus === 'Needs human reply');
-  if (leadsView === 'unassigned') list = list.filter((l) => !l.owner);
+  else if (leadsView === 'warm') list = list.filter((l) => l.score >= 60 && l.score < 80);
+  else if (leadsView === 'needs-human') list = list.filter((l) => l.aiStatus === 'Needs human reply');
+  else if (leadsView === 'unassigned') list = list.filter((l) => !l.owner);
+  else if (leadsView === 'due') list = list.filter((l) => l.nextFollowUp && l.nextFollowUp.slice(0, 10) <= today);
+  else if (leadsView === 'stale') list = list.filter((l) => daysSince(l.lastActivityAt || l.firstContactAt) >= 3);
+  else if (leadsView === 'no-response') list = list.filter((l) => !l.lastAiMessage);
+  else if (leadsView === 'briefs-pending') list = list.filter((l) => !l.brief);
+  else if (leadsView === 'won') list = list.filter((l) => l.dealStage === 'Won');
+  else if (leadsView === 'prequal') list = list.filter((l) => l.leadStatus === 'New');
   return list;
+}
+
+// Jump to Leads with an exact filter — used by the clickable KPI cards.
+function goToLeads(view, filters) {
+  leadsView = view;
+  leadsFilters = { search: '', status: '', aiStatus: '', source: '', need: '', ...(filters || {}) };
+  location.hash = '#/leads';
 }
 
 async function renderLeads(view) {
   view = view || $('#view');
   await loadLeads();
   const list = filteredLeads();
-  const tabs = [['all', 'All'], ['hot', 'Hot'], ['needs-human', 'Needs human reply'], ['unassigned', 'Unassigned']];
+  const tabs = [['all', 'All'], ['hot', 'Hot'], ['warm', 'Warm'], ['needs-human', 'Needs human reply'], ['unassigned', 'Unassigned'], ['due', 'Follow-ups due'], ['stale', 'Stale'], ['prequal', 'Pre-qualify']];
   view.innerHTML = `
     <h1>Leads</h1>
     <p class="sub">${list.length} leads shown · ${leadsCache.length} total</p>
     <div class="view-tabs">
       ${tabs.map(([v, label]) => `<button class="view-tab ${leadsView === v ? 'active' : ''}" data-view="${v}">${label}</button>`).join('')}
-      <button class="view-tab" data-mode="table" style="${leadsMode === 'table' ? 'background:#0d7a3d;color:#fff;border-color:#0d7a3d;' : ''}">Table</button>
-      <button class="view-tab" data-mode="kanban" style="${leadsMode === 'kanban' ? 'background:#0d7a3d;color:#fff;border-color:#0d7a3d;' : ''}">Kanban</button>
+      <button class="view-tab ${leadsMode === 'table' ? 'active' : ''}" data-mode="table">Table</button>
+      <button class="view-tab ${leadsMode === 'kanban' ? 'active' : ''}" data-mode="kanban">Kanban</button>
     </div>
     <div class="filters">
       <select id="f-status"><option value="">All statuses</option>${selectOptions(LEAD_STATUSES, leadsFilters.status)}</select>
@@ -341,6 +414,39 @@ async function openLead(id) {
     if (!confirm('Delete this lead? This cannot be undone.')) return;
     try { await api(`/api/leads/${id}`, 'DELETE'); toast('Lead deleted.'); $('#lead-modal').hidden = true; route(); } catch (e) { toast(e.message); }
   });
+}
+
+// --- Team Briefing ---------------------------------------------------
+// What the team is talking to, in priority order: Hot first, then Warm,
+// Cold, then the thin-info / no-response leads. Every lead shows its
+// brief + talk track and ends with the same ask: book a discovery call.
+// A lead appears in exactly one group (highest priority first).
+async function renderBriefing(view) {
+  leadsFilters = { search: '', status: '', aiStatus: '', source: '', need: '' };
+  const leads = await loadLeads();
+  const groups = [
+    ['Hot — talk first', leads.filter((l) => l.score >= 80)],
+    ['Warm', leads.filter((l) => l.score >= 60 && l.score < 80)],
+    ['Cold / nurture', leads.filter((l) => l.score >= 40 && l.score < 60)],
+    ['Needs info / no response yet', leads.filter((l) => l.score < 40 || l.briefFlag === 'Low info' || l.briefFlag === 'No response yet')],
+  ];
+  const seen = new Set();
+  const deduped = groups.map(([title, items]) => {
+    const fresh = items.filter((l) => !seen.has(l.id));
+    fresh.forEach((l) => seen.add(l.id));
+    return [title, fresh];
+  });
+  view.innerHTML = `<h1>Team Briefing</h1>
+    <p class="sub">What the team is talking to, in priority order. Every lead ends with the same ask: book a discovery call.</p>` +
+    deduped.map(([title, items]) => `<div class="card"><h2>${esc(title)} (${items.length})</h2>
+      ${items.map((l) => `<div class="list-item row-link" data-lead="${l.id}">
+        <strong>${esc(l.fullName || 'No name')}</strong> · ${esc(l.whatsappNumber)} ${pillFor(l.tier)}
+        <div class="muted">${esc(l.business || 'No business')} · ${esc(l.need || 'Need not shared')} · ${esc(l.aiStatus || '')}</div>
+        ${l.brief ? `<div class="brief"><span class="flag">${esc(l.briefFlag)}</span> — ${esc(l.brief)}</div>` : ''}
+        <div class="muted"><strong>Talk track:</strong> ${esc(talkTrackFor(l))}</div>
+        <div class="muted"><strong>Next:</strong> ask them to book a discovery call.</div>
+      </div>`).join('') || '<p class="muted">None in this group.</p>'}</div>`).join('');
+  view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
 }
 
 function openAddLead() {
@@ -482,7 +588,7 @@ async function renderTeam(view) {
         <div>${fieldRow('Name', '<input id="tm-name">')}</div>
         <div>${fieldRow('Email', '<input id="tm-email" type="email">')}</div>
         <div>${fieldRow('Role', `<select id="tm-role">${selectOptions(ROLES, 'Closer')}</select>`)}</div>
-        <div>${fieldRow('Department', '<input id="tm-dept" placeholder="e.g. Closing">')}</div>
+        <div>${fieldRow('Department', `<select id="tm-dept">${selectOptions(DEPARTMENTS, 'Closing')}</select>`)}</div>
       </div>
       <button id="tm-add" class="btn-primary" style="width:auto;">Add member</button>
     </div>

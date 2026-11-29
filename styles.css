@@ -52,6 +52,8 @@ h1 { font-size: 24px; margin: 0 0 4px; }
 /* Cards / KPIs */
 .kpi-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; margin-bottom: 20px; }
 .kpi { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; }
+.kpi[data-kpi] { cursor: pointer; }
+.kpi[data-kpi]:hover { border-color: var(--accent); }
 .kpi.hot { border-color: #f0c36d; background: #fffaf0; }
 .kpi .kpi-num { font-size: 26px; font-weight: 800; }
 .kpi .kpi-label { font-size: 13px; color: var(--muted); }
@@ -100,6 +102,7 @@ tr:hover td { background: #fafafa; }
 
 /* Modal */
 .modal { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: flex-start; justify-content: center; padding: 40px 16px; z-index: 50; overflow-y: auto; }
+.modal[hidden] { display: none; }
 .modal-card { background: #fff; border-radius: 14px; padding: 22px; width: 100%; max-width: 640px; }
 .modal-small { max-width: 420px; }
 .modal-head { display: flex; justify-content: space-between; align-items: center; }
