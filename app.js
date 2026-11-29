@@ -11,6 +11,8 @@ const LEAD_STATUSES = ['New', 'Contacted', 'Follow-up', 'No Response', 'Qualifie
 const REASONS = ['Budget', 'No budget', 'Not ready', 'Wrong audience', 'Spam/test', 'Competitor', 'Duplicate', 'Test / dummy data', 'Other'];
 const NEXT_ACTIONS = ['Call', 'WhatsApp message', 'Send proposal', 'Book discovery call', 'Follow up', 'Send trial details', 'Mark qualified', 'Mark lost', 'Other'];
 const DEAL_STAGES = ['New', 'Contacted', 'Discovery call', 'Proposal', 'Negotiation', 'Won', 'Lost'];
+// Conversion chain for the deal funnel (Lost is terminal, not a step).
+const FUNNEL_CHAIN = ['New', 'Contacted', 'Discovery call', 'Proposal', 'Negotiation', 'Won'];
 const ROLES = ['Admin', 'Manager', 'Closer'];
 const DEPARTMENTS = ['Closing', 'Pre-qualification', 'Operations', 'Management'];
 
@@ -56,6 +58,11 @@ async function showApp() {
   // Role gating: Team/Settings are Admin-only in the UI (server enforces too).
   document.querySelectorAll('[data-admin-only]').forEach((el) => {
     el.style.display = v && v.role === 'Admin' ? '' : 'none';
+  });
+  // The Activity Log is Admin + Manager only (server enforces too);
+  // closers never see it, so hide the nav item for them.
+  document.querySelectorAll('[data-admin-manager-only]').forEach((el) => {
+    el.style.display = v && v.role !== 'Closer' ? '' : 'none';
   });
   route();
 }
@@ -139,6 +146,7 @@ async function route() {
     if (r === 'dashboard') await renderDashboard(view);
     else if (r === 'leads') await renderLeads(view);
     else if (r === 'briefing') await renderBriefing(view);
+    else if (r === 'activity') await renderActivity(view);
     else if (r === 'pipeline') await renderPipeline(view);
     else if (r === 'contacts') await renderContacts(view);
     else if (r === 'activities') await renderActivities(view);
@@ -181,13 +189,21 @@ function talkTrackFor(l) {
   if (l.aiStatus === 'Call booked') return `Confirm the call slot with ${name}, then run the discovery call and map their funnel.`;
   return `Open on what ${name} said they need, confirm budget and timeline early, and push to book the discovery call.`;
 }
+// Conversion between two consecutive deal stages, count-based:
+// "X% (n/m)" where m is the previous stage's count and n this stage's.
+// "—" when the previous stage is empty (nothing to convert from).
+function stageConversion(n, m) {
+  if (!m) return '—';
+  return `${Math.round((n / m) * 100)}% (${n}/${m})`;
+}
 function selectOptions(list, current) {
   return list.map((v) => `<option value="${esc(v)}" ${v === current ? 'selected' : ''}>${esc(v)}</option>`).join('');
 }
 
 // --- Dashboard -------------------------------------------------------
 async function renderDashboard(view) {
-  const d = await api('/api/dashboard', 'GET');
+  // Pipeline data feeds the Deal funnel card (stage counts + conversions).
+  const [d, pipe] = await Promise.all([api('/api/dashboard', 'GET'), api('/api/pipeline', 'GET')]);
   const k = d.kpis;
   const todayStr = new Date().toISOString().slice(0, 10);
   const dueHtml = (d.dueLeads || []).map((l) => {
@@ -225,6 +241,11 @@ async function renderDashboard(view) {
       <div class="card"><h2>Funnel (lead status)</h2>${d.funnel.map((f) => `<div class="list-item">${esc(f.status)} — <strong>${f.count}</strong></div>`).join('') || '<p class="muted">No leads yet.</p>'}</div>
       <div class="card"><h2>Sources</h2>${d.sources.map((s) => `<div class="list-item">${esc(s.source)} — <strong>${s.count}</strong></div>`).join('') || '<p class="muted">No leads yet.</p>'}</div>
     </div>
+    <div class="card"><h2>Deal funnel</h2><p class="muted">Count-based conversion between consecutive deal stages. Deal values are not used — most are still ₹0.</p>${FUNNEL_CHAIN.map((stage, i) => {
+      const n = (pipe.stages[stage] || []).length;
+      const conv = i === 0 ? '' : ` · <span class="muted">from ${esc(FUNNEL_CHAIN[i - 1])}: ${stageConversion(n, (pipe.stages[FUNNEL_CHAIN[i - 1]] || []).length)}</span>`;
+      return `<div class="list-item">${esc(stage)} — <strong>${n}</strong>${conv}</div>`;
+    }).join('')}</div>
     <div class="card"><h2>Hot leads — talk first</h2>${d.hotLeads.map((l) => leadRow(l)).join('') || '<p class="muted">No hot leads right now.</p>'}</div>
     <div class="grid-2">
       <div class="card"><h2>Needs human reply</h2>${(d.silentLeads || []).slice(0, 5).map((l) => leadRow(l)).join('') || '<p class="muted">Nothing waiting.</p>'}</div>
@@ -388,8 +409,26 @@ async function openLead(id) {
       <button id="lm-save" class="btn-primary">Save</button>
       <button id="lm-brief" class="btn-secondary">Regenerate brief</button>
       ${viewer() && viewer().role === 'Admin' ? '<button id="lm-delete" class="btn-danger">Delete lead</button>' : ''}
-    </div>`;
+    </div>
+    ${viewer() && viewer().role !== 'Closer' ? '<div id="lm-timeline"><h3>Timeline</h3><p class="muted">Loading…</p></div>' : ''}`;
   $('#lead-modal').hidden = false;
+  // Per-lead timeline (Admin/Manager only — the endpoint is closed to
+  // closers, so they get no Timeline section at all).
+  if (viewer() && viewer().role !== 'Closer') {
+    api(`/api/activity-log?lead_id=${id}&limit=100`, 'GET').then((data) => {
+      const el = $('#lm-timeline');
+      if (!el) return;
+      const entries = data.entries || [];
+      el.innerHTML = '<h3>Timeline</h3>' + (entries.map((e) => `<div class="list-item">
+        <strong>${esc(e.actor_name || e.actor_email || 'Someone')}</strong> <span class="muted">(${esc(e.actor_role || '')})</span> · ${esc(e.action)}
+        <div class="muted">${fmtDate(e.created_at)}</div>
+        ${e.detail ? `<div>${esc(e.detail)}</div>` : ''}
+      </div>`).join('') || '<p class="muted">No activity recorded yet.</p>');
+    }).catch(() => {
+      const el = $('#lm-timeline');
+      if (el) el.innerHTML = '<h3>Timeline</h3><p class="muted">Could not load the timeline.</p>';
+    });
+  }
   $('#lm-save').addEventListener('click', async () => {
     try {
       await api(`/api/leads/${id}`, 'PATCH', {
@@ -449,6 +488,30 @@ async function renderBriefing(view) {
   view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
 }
 
+// --- Activity Log ----------------------------------------------------
+// Who did what, when. Admin + Manager only (the server enforces it;
+// closers never see this nav item). Lead numbers open the lead modal.
+async function renderActivity(view, limit = 100) {
+  const data = await api(`/api/activity-log?limit=${limit}`, 'GET');
+  const entries = data.entries || [];
+  view.innerHTML = `<h1>Activity Log</h1>
+    <p class="sub">Every lead, activity and team change, newest first. An entry keeps the lead's number even after the lead is deleted.</p>
+    <div class="card">${entries.map((e) => {
+      const lead = e.lead_id
+        ? `<span class="row-link" data-lead="${e.lead_id}" style="cursor:pointer;color:var(--accent);">${esc(e.lead_number || '#' + e.lead_id)}</span>`
+        : `<span class="muted">${esc(e.lead_number || '—')}</span>`;
+      return `<div class="list-item">
+        <strong>${esc(e.actor_name || e.actor_email || 'Someone')}</strong> <span class="muted">(${esc(e.actor_role || '')})</span> · ${esc(e.action)}
+        <div class="muted">${fmtDate(e.created_at)} · Lead ${lead}</div>
+        ${e.detail ? `<div>${esc(e.detail)}</div>` : ''}
+      </div>`;
+    }).join('') || '<p class="muted">No activity recorded yet.</p>'}
+    ${entries.length === limit && limit < 500 ? '<button id="act-more" class="btn-secondary" style="margin-top:12px;">Show more (up to 500)</button>' : ''}</div>`;
+  view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
+  const more = view.querySelector('#act-more');
+  if (more) more.addEventListener('click', () => renderActivity(view, 500));
+}
+
 function openAddLead() {
   const form = $('#add-lead-form');
   form.innerHTML = `
@@ -483,7 +546,18 @@ async function renderPipeline(view) {
     <p class="sub">${total} deals · ₹${value.toLocaleString('en-IN')} total value. Move a lead by changing its stage on the card.</p>
     <div class="kanban">${DEAL_STAGES.map((stage) => {
       const items = data.stages[stage] || [];
-      return `<div class="kanban-col"><h3>${esc(stage)} (${items.length})</h3>
+      // Conversion from the previous stage in the funnel chain
+      // (count-based; "—" when the previous stage is empty). New is
+      // the start of the funnel and Lost is terminal, so neither gets
+      // a conversion line.
+      const idx = FUNNEL_CHAIN.indexOf(stage);
+      let conv = '';
+      if (idx > 0) {
+        const prev = FUNNEL_CHAIN[idx - 1];
+        const m = (data.stages[prev] || []).length;
+        conv = `<div class="muted">Conversion from ${esc(prev)}: ${stageConversion(items.length, m)}</div>`;
+      }
+      return `<div class="kanban-col"><h3>${esc(stage)} (${items.length})</h3>${conv}
       ${items.map((l) => `<div class="kanban-card row-link" data-lead="${l.id}">
         <div class="name">${esc(l.fullName || 'No name')}</div>
         <div class="meta">${esc(l.whatsappNumber)} · ₹${(l.dealValue || 0).toLocaleString('en-IN')} · ${l.score} pts</div>
