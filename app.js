@@ -389,6 +389,227 @@ function goToLeads(view, filters) {
   location.hash = '#/leads';
 }
 
+// --- Kanban drag & drop + sliding ---------------------------------------
+// Shared by the Leads kanban (leadStatus) and the Pipeline kanban
+// (dealStage).
+//
+// Desktop: standard HTML5 drag-and-drop — drag a card to another column.
+// Mobile: press and HOLD a card (~400ms) to pick it up, then drag it.
+// A plain swipe keeps scrolling the kanban: the hold timer is cancelled
+// as soon as the finger moves more than ~10px, so scrolling never starts
+// a drag. While a touch drag is active, dragging near the left/right edge
+// auto-scrolls the kanban so far columns can be reached.
+//
+// A drag never moves the card in the DOM before the server confirms it:
+// the PATCH goes first, then the view re-renders. On failure the card
+// stays where it was and the error is toasted. The status/stage <select>
+// on each card keeps working as the fallback. A click that follows a
+// drag is suppressed (see openLead) so the lead modal does not open by
+// accident.
+
+let kanbanSuppressClickUntil = 0;
+function kanbanClickSuppressed() { return Date.now() < kanbanSuppressClickUntil; }
+function kanbanNoteDragged() { kanbanSuppressClickUntil = Date.now() + 250; }
+
+async function moveKanbanCard(leadId, field, targetStage, rerender, toastMsg) {
+  try {
+    await api(`/api/leads/${leadId}`, 'PATCH', { [field]: targetStage });
+    toast(toastMsg);
+    rerender();
+  } catch (e) {
+    toast(e.message);
+    rerender();
+  }
+}
+
+function kanbanScrollStep(kanbanEl) {
+  const col = kanbanEl.querySelector('.kanban-col');
+  return col ? col.offsetWidth + 12 : 262;
+}
+
+function updateKanbanNav(kanbanEl) {
+  const wrap = kanbanEl.parentElement;
+  if (!wrap) return;
+  const prev = wrap.querySelector('[data-kanban-scroll="-1"]');
+  const next = wrap.querySelector('[data-kanban-scroll="1"]');
+  if (!prev || !next) return;
+  const max = kanbanEl.scrollWidth - kanbanEl.clientWidth;
+  prev.disabled = kanbanEl.scrollLeft <= 0;
+  next.disabled = kanbanEl.scrollLeft >= max - 1;
+}
+
+function bindKanbanNav(kanbanEl) {
+  const wrap = kanbanEl.parentElement;
+  if (!wrap) return;
+  wrap.querySelectorAll('[data-kanban-scroll]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      kanbanEl.scrollBy({ left: Number(btn.dataset.kanbanScroll) * kanbanScrollStep(kanbanEl), behavior: 'smooth' });
+    });
+  });
+  kanbanEl.addEventListener('scroll', () => updateKanbanNav(kanbanEl), { passive: true });
+  updateKanbanNav(kanbanEl);
+}
+
+// Press-and-hold to drag on touch devices. A plain swipe must keep
+// scrolling, so the drag only starts after the finger has been held
+// still for HOLD_MS. Moving more than MOVE_PX before the timer fires
+// cancels the hold and the touch scrolls normally.
+const KANBAN_HOLD_MS = 400;
+const KANBAN_MOVE_PX = 10;
+
+function bindKanbanTouch(card, kanbanEl, opts) {
+  let timer = null;
+  let startX = 0, startY = 0;
+  let active = false;
+  let ghost = null;
+  let overCol = null;
+  let lastX = 0, lastY = 0;
+  let rafId = null;
+  const leadId = Number(card.dataset.lead);
+  const fromStage = () => { const c = card.closest('.kanban-col'); return c ? c.dataset.stage : null; };
+
+  function clearOver() {
+    if (overCol) overCol.classList.remove('drag-over');
+    overCol = null;
+  }
+  function highlightAt(x, y) {
+    const el = document.elementFromPoint(x, y);
+    const col = el && el.closest ? el.closest('.kanban-col') : null;
+    if (col !== overCol) {
+      clearOver();
+      overCol = col;
+      if (overCol) overCol.classList.add('drag-over');
+    }
+  }
+  function moveGhost(x, y) {
+    if (!ghost) return;
+    ghost.style.transform = `translate(${x - ghost.offsetWidth / 2}px, ${y - ghost.offsetHeight / 2 - 44}px)`;
+  }
+  function autoScroll() {
+    if (!active) return;
+    const r = kanbanEl.getBoundingClientRect();
+    if (lastX < r.left + 56 && kanbanEl.scrollLeft > 0) kanbanEl.scrollLeft -= 12;
+    else if (lastX > r.right - 56 && kanbanEl.scrollLeft < kanbanEl.scrollWidth - kanbanEl.clientWidth) kanbanEl.scrollLeft += 12;
+    rafId = requestAnimationFrame(autoScroll);
+  }
+  function startDrag(x, y) {
+    active = true;
+    lastX = x; lastY = y;
+    kanbanEl.style.scrollBehavior = 'auto';
+    card.classList.add('dragging');
+    ghost = card.cloneNode(true);
+    ghost.classList.add('kanban-drag-ghost');
+    ghost.classList.remove('dragging');
+    ghost.removeAttribute('draggable');
+    ghost.style.width = card.offsetWidth + 'px';
+    document.body.appendChild(ghost);
+    moveGhost(x, y);
+    highlightAt(x, y);
+    rafId = requestAnimationFrame(autoScroll);
+    if (navigator.vibrate) { try { navigator.vibrate(15); } catch (_) { /* ignore */ } }
+  }
+  function endDrag(commit) {
+    if (rafId) cancelAnimationFrame(rafId);
+    rafId = null;
+    if (ghost) { ghost.remove(); ghost = null; }
+    card.classList.remove('dragging');
+    kanbanEl.style.scrollBehavior = '';
+    const target = overCol ? overCol.dataset.stage : null;
+    clearOver();
+    active = false;
+    kanbanNoteDragged();
+    if (commit && target && target !== fromStage()) {
+      moveKanbanCard(leadId, opts.field, target, opts.rerender, opts.toastMsg);
+    }
+  }
+
+  card.addEventListener('touchstart', (e) => {
+    if (e.target.closest('select')) return;
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    startX = t.clientX; startY = t.clientY;
+    timer = setTimeout(() => { timer = null; startDrag(startX, startY); }, KANBAN_HOLD_MS);
+  }, { passive: true });
+
+  card.addEventListener('touchmove', (e) => {
+    if (!active) {
+      if (timer) {
+        const t = e.touches[0];
+        if (Math.abs(t.clientX - startX) > KANBAN_MOVE_PX || Math.abs(t.clientY - startY) > KANBAN_MOVE_PX) {
+          clearTimeout(timer); timer = null;
+        }
+      }
+      return;
+    }
+    e.preventDefault();
+    const t = e.touches[0];
+    lastX = t.clientX; lastY = t.clientY;
+    moveGhost(lastX, lastY);
+    highlightAt(lastX, lastY);
+  }, { passive: false });
+
+  card.addEventListener('touchend', () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (active) endDrag(true);
+  });
+  card.addEventListener('touchcancel', () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (active) endDrag(false);
+  });
+}
+
+function enableKanban(kanbanEl, opts) {
+  // opts: { field: 'leadStatus' | 'dealStage', rerender: () => void, toastMsg: string }
+  if (!kanbanEl) return;
+  bindKanbanNav(kanbanEl);
+  const cols = [...kanbanEl.querySelectorAll('.kanban-col')];
+  const cards = [...kanbanEl.querySelectorAll('.kanban-card')];
+  const clearHighlights = () => cols.forEach((c) => c.classList.remove('drag-over'));
+
+  let dragLeadId = null;
+  let dragFromStage = null;
+  cards.forEach((card) => {
+    card.setAttribute('draggable', 'true');
+    card.addEventListener('dragstart', (e) => {
+      if (e.target.closest('select')) { e.preventDefault(); return; }
+      dragLeadId = Number(card.dataset.lead);
+      const col = card.closest('.kanban-col');
+      dragFromStage = col ? col.dataset.stage : null;
+      e.dataTransfer.setData('text/plain', String(dragLeadId));
+      e.dataTransfer.effectAllowed = 'move';
+      card.classList.add('dragging');
+    });
+    card.addEventListener('dragend', () => {
+      card.classList.remove('dragging');
+      clearHighlights();
+      dragLeadId = null;
+      kanbanNoteDragged();
+    });
+    bindKanbanTouch(card, kanbanEl, opts);
+  });
+  cols.forEach((col) => {
+    col.addEventListener('dragover', (e) => {
+      if (dragLeadId == null) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      clearHighlights();
+      col.classList.add('drag-over');
+    });
+    col.addEventListener('dragleave', (e) => {
+      if (col.contains(e.relatedTarget)) return;
+      col.classList.remove('drag-over');
+    });
+    col.addEventListener('drop', (e) => {
+      e.preventDefault();
+      clearHighlights();
+      const target = col.dataset.stage;
+      if (dragLeadId == null || target === dragFromStage) return;
+      kanbanNoteDragged();
+      moveKanbanCard(dragLeadId, opts.field, target, opts.rerender, opts.toastMsg);
+    });
+  });
+}
+
 async function renderLeads(view) {
   view = view || $('#view');
   await loadLeads();
@@ -426,8 +647,15 @@ async function renderLeads(view) {
     const cols = {};
     for (const s of LEAD_STATUSES) cols[s] = [];
     for (const l of list) (cols[l.leadStatus] || (cols[l.leadStatus] = [])).push(l);
-    body.innerHTML = `<div class="kanban">${Object.entries(cols).map(([stage, items]) => `
-      <div class="kanban-col"><h3>${esc(stage)} (${items.length})</h3>
+    body.innerHTML = `<div class="kanban-nav-row">
+      <span class="muted">Drag a card to another column to move it · on mobile, press and hold a card to drag</span>
+      <span class="kanban-nav-btns">
+        <button class="kanban-nav" data-kanban-scroll="-1" aria-label="Scroll columns left">‹</button>
+        <button class="kanban-nav" data-kanban-scroll="1" aria-label="Scroll columns right">›</button>
+      </span>
+    </div>
+    <div class="kanban">${Object.entries(cols).map(([stage, items]) => `
+      <div class="kanban-col" data-stage="${esc(stage)}"><h3>${esc(stage)} (${items.length})</h3>
       ${items.map((l) => `<div class="kanban-card row-link" data-lead="${l.id}">
         <div class="name">${esc(l.fullName || 'No name')}</div>
         <div class="meta">${esc(l.whatsappNumber)} · ${l.score} · ${esc(l.aiStatus || '')}</div>
@@ -437,6 +665,7 @@ async function renderLeads(view) {
       try { await api(`/api/leads/${sel.dataset.move}`, 'PATCH', { leadStatus: sel.value }); toast('Status updated.'); renderLeads(); }
       catch (e) { toast(e.message); }
     }));
+    enableKanban(body.querySelector('.kanban'), { field: 'leadStatus', rerender: () => renderLeads(), toastMsg: 'Status updated.' });
   }
   view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
 }
@@ -446,6 +675,9 @@ function fieldRow(label, inner) {
 }
 
 async function openLead(id) {
+  // A click that follows a kanban drag (desktop or touch) must not open
+  // the lead — the user was moving the card, not tapping it.
+  if (kanbanClickSuppressed()) return;
   const data = await api(`/api/leads/${id}`, 'GET');
   const l = data.lead;
   $('#lead-modal-title').textContent = `${l.fullName || 'No name'} · ${l.whatsappNumber}`;
@@ -638,7 +870,14 @@ async function renderPipeline(view) {
   const value = Object.values(data.stages).flat().reduce((a, l) => a + (l.dealValue || 0), 0);
   view.innerHTML = `
     <h1>Pipeline</h1>
-    <p class="sub">${total} deals · ₹${value.toLocaleString('en-IN')} total value. Move a lead by changing its stage on the card.</p>
+    <p class="sub">${total} deals · ₹${value.toLocaleString('en-IN')} total value. Drag a card to another column, or change its stage on the card.</p>
+    <div class="kanban-nav-row">
+      <span class="muted">Drag a card to another column to move it · on mobile, press and hold a card to drag</span>
+      <span class="kanban-nav-btns">
+        <button class="kanban-nav" data-kanban-scroll="-1" aria-label="Scroll columns left">‹</button>
+        <button class="kanban-nav" data-kanban-scroll="1" aria-label="Scroll columns right">›</button>
+      </span>
+    </div>
     <div class="kanban">${DEAL_STAGES.map((stage) => {
       const items = data.stages[stage] || [];
       // Conversion from the previous stage in the funnel chain
@@ -652,7 +891,7 @@ async function renderPipeline(view) {
         const m = (data.stages[prev] || []).length;
         conv = `<div class="muted">Conversion from ${esc(prev)}: ${stageConversion(items.length, m)}</div>`;
       }
-      return `<div class="kanban-col"><h3>${esc(stage)} (${items.length})</h3>${conv}
+      return `<div class="kanban-col" data-stage="${esc(stage)}"><h3>${esc(stage)} (${items.length})</h3>${conv}
       ${items.map((l) => `<div class="kanban-card row-link" data-lead="${l.id}">
         <div class="name">${esc(l.fullName || 'No name')}</div>
         <div class="meta">${esc(l.whatsappNumber)} · ₹${(l.dealValue || 0).toLocaleString('en-IN')} · ${l.score} pts</div>
@@ -663,6 +902,7 @@ async function renderPipeline(view) {
     try { await api(`/api/leads/${sel.dataset.stage}`, 'PATCH', { dealStage: sel.value }); toast('Deal moved.'); renderPipeline(view); }
     catch (e) { toast(e.message); }
   }));
+  enableKanban(view.querySelector('.kanban'), { field: 'dealStage', rerender: () => renderPipeline(view), toastMsg: 'Deal moved.' });
   view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
 }
 
@@ -737,10 +977,14 @@ async function renderCalendar(view) {
   let gcalHtml = '';
   if (isPrivileged) {
     try {
-      const g = await api(`/api/calendar/google?month=${calendarMonth}`, 'GET');
-      if (!g.configured) {
-        gcalHtml = `<div class="card"><h2>Google Calendar — not connected</h2><p class="muted">${esc(g.reason || 'Google Calendar is not connected yet.')}</p></div>`;
+      // Status first: when not connected there is no point calling the
+      // events endpoint, and the status tells the UI to offer the
+      // connect button instead of a dead end.
+      const st = await api('/api/auth/google/status', 'GET');
+      if (!st.configured) {
+        gcalHtml = `<div class="card"><h2>Google Calendar — not connected</h2><p class="muted">Connect the team's Google Calendar to see its events here and add events from the ERP.</p><button id="cal-connect" class="btn-primary" style="width:auto;">Connect Google Calendar</button></div>`;
       } else {
+        const g = await api(`/api/calendar/google?month=${calendarMonth}`, 'GET');
         gcalHtml = `<div class="card"><h2>Google Calendar (${g.events.length} event${g.events.length === 1 ? '' : 's'})</h2>
           ${g.events.map((e) => `<div class="list-item"><strong>${esc(e.summary)}</strong> · ${fmtDate(e.start)}${e.end ? ' – ' + fmtDate(e.end) : ''}${e.htmlLink ? ` · <a href="${esc(e.htmlLink)}" target="_blank" rel="noopener">Open in Google Calendar</a>` : ''}</div>`).join('') || '<p class="muted">No Google events this month.</p>'}</div>`;
       }
@@ -772,6 +1016,12 @@ async function renderCalendar(view) {
   view.querySelector('#cal-today').addEventListener('click', () => { calendarMonth = new Date().toISOString().slice(0, 7); renderCalendar(view); });
   const gcBtn = view.querySelector('#cal-gcreate');
   if (gcBtn) gcBtn.addEventListener('click', () => openGoogleEventForm(view));
+  // Connect button (only rendered when the calendar is not connected).
+  // Full-page navigation to the Worker's connect endpoint: the session
+  // travels as the lv_session cookie, which the Worker reads (the
+  // Bearer header can't be sent on a plain navigation).
+  const connBtn = view.querySelector('#cal-connect');
+  if (connBtn) connBtn.addEventListener('click', () => { location.href = API + '/auth/google/connect'; });
   view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
 }
 
@@ -927,12 +1177,37 @@ async function renderSettings(view) {
   });
 }
 
+// --- Google Calendar OAuth return -----------------------------------
+// The Worker redirects back here after the connect flow with
+// ?gcal=connected or ?gcal=error&reason=<code>. Toast the result once,
+// then strip the param so a refresh doesn't re-toast.
+const GCAL_ERROR_MESSAGES = {
+  bad_state: 'The sign-in request expired or was already used. Try connecting again.',
+  no_refresh_token: 'Google did not return a refresh token — it was already granted to this account. Revoke LeadsVault access at myaccount.google.com/permissions, then connect again.',
+  token_exchange_failed: 'Google refused the authorisation. Try connecting again.',
+  access_denied: 'The Google sign-in was cancelled.',
+  consent_failed: 'Google refused the sign-in request. Try connecting again.',
+  oauth_not_configured: 'The Google OAuth client is not configured on the server.',
+};
+function handleGcalReturn() {
+  const params = new URLSearchParams(location.search);
+  const result = params.get('gcal');
+  if (!result) return;
+  const reason = params.get('reason') || '';
+  history.replaceState(null, '', location.pathname + location.hash);
+  setTimeout(() => {
+    if (result === 'connected') toast('Google Calendar connected.');
+    else toast('Google Calendar could not be connected' + (GCAL_ERROR_MESSAGES[reason] ? ': ' + GCAL_ERROR_MESSAGES[reason] : reason ? ' (' + reason + ').' : '.'));
+  }, 150);
+}
+
 // --- Boot ------------------------------------------------------------
 (async () => {
   if (!API || API.includes('REPLACE-WITH')) {
     document.body.innerHTML = '<p style="padding:40px;font-family:sans-serif;">LeadsVault is not configured yet: set the Worker URL in <code>config.js</code> (API_BASE_URL).</p>';
     return;
   }
+  handleGcalReturn();
   if (token()) {
     try {
       const me = await api('/api/auth/me', 'GET');
