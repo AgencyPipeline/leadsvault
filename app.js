@@ -1125,11 +1125,19 @@ async function renderCalendar(view) {
   const gcBtn = view.querySelector('#cal-gcreate');
   if (gcBtn) gcBtn.addEventListener('click', () => openGoogleEventForm(view));
   // Connect button (only rendered when the calendar is not connected).
-  // Full-page navigation to the Worker's connect endpoint: the session
-  // travels as the lv_session cookie, which the Worker reads (the
-  // Bearer header can't be sent on a plain navigation).
+  // Fetch the Google consent URL with the Bearer <redacted> (api() sends it),
+  // then navigate to it. A plain navigation to the connect endpoint
+  // cannot send the Bearer <redacted> and the lv_session cookie is not
+  // reliably set cross-origin, so it failed with "login required"
+  // even while logged in.
   const connBtn = view.querySelector('#cal-connect');
-  if (connBtn) connBtn.addEventListener('click', () => { location.href = API + '/auth/google/connect'; });
+  if (connBtn) connBtn.addEventListener('click', async () => {
+    try {
+      const data = await api('/auth/google/connect?json=1');
+      if (data.authUrl) location.href = data.authUrl;
+      else toast('Could not start the Google sign-in. Try again.');
+    } catch (e) { toast(e.message || 'Could not start the Google sign-in. Try again.'); }
+  });
   view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
 }
 
