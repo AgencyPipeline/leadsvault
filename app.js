@@ -1149,17 +1149,105 @@ function monthGridHtml({ year, month, googleEvents, days }) {
   return `<div class="cal-grid"><div class="cal-weekdays">${weekdayNames.map((w) => `<div class="cal-weekday">${w}</div>`).join('')}</div><div class="cal-days">${cells.join('')}</div></div>`;
 }
 
+// Booking fields Cal.com appends to the end of an event description,
+// one per line — pulled out of the prose and rendered as a details
+// table instead of a wall of text.
+const EVENT_DETAIL_FIELDS = [
+  { re: /^Average Order Value \(ticket size\):\s*(.+)$/i, label: 'Average Order Value' },
+  { re: /^Last Quarter Revenue:\s*(.+)$/i, label: 'Last Quarter Revenue' },
+  { re: /^Your Business Description:\s*(.+)$/i, label: 'Business Description' },
+  { re: /^Website:\s*(.+)$/i, label: 'Website' },
+  { re: /^WhatsApp Number:\s*(.+)$/i, label: 'WhatsApp Number' },
+  { re: /^Need to reschedule or cancel\?\s*(.+)$/i, label: 'Reschedule / cancel' },
+];
+
+// Linkify bare URLs in already-escaped text. hrefs keep the &amp;
+// form browsers decode, so a URL with query params still works.
+function linkifyEscaped(text) {
+  return text
+    .replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>')
+    .replace(/(^|[\s(>])(www\.[^\s<]+)/g, '$1<a href="https://$2" target="_blank" rel="noopener">$2</a>');
+}
+
+// Structured event description (pure — tested in test-calendar-grid.mjs).
+// Cal.com event descriptions arrive as one block: a "What / Invitee
+// timezone / Who / Where" header, then the pitch (with "* item" bullets),
+// then labeled booking fields. A plain <p> collapsed all of that into
+// a wall of text, so this renders it properly: header dropped (the
+// modal already shows title, time, Meet link and attendees), pitch as
+// paragraphs + a bullet list, booking fields as a details table.
+function formatEventDescription(desc) {
+  const raw = (desc || '').trim();
+  if (!raw) return '<p class="muted">No description.</p>';
+  let lines = raw.split(/\r?\n/).map((l) => l.trim());
+  // Find the "Description" line that starts the real body (Cal.com
+  // header). "Your Business Description:" is a booking field, not it.
+  const descIdx = lines.findIndex((l) => /^Description\s*:?\s*(.*)$/i.test(l));
+  let body;
+  if (descIdx >= 0) {
+    const rest = lines[descIdx].replace(/^Description\s*:?\s*/i, '');
+    body = (rest ? [rest] : []).concat(lines.slice(descIdx + 1));
+  } else {
+    // No header: drop any leading What/Who/Where/Invitee lines anyway.
+    body = lines.filter((l) => !/^(What|Invitee timezone|Who|Where)\s*:/i.test(l));
+  }
+  // A collapsed bullet run ("We'll analyze your: * A * B * C") expands
+  // back into a lead-in line plus one bullet per item.
+  const expanded = [];
+  body.forEach((l) => {
+    const m = l.match(/^(.*:)\s*\*\s*(.+)$/);
+    if (m && m[2].includes(' * ')) {
+      expanded.push(m[1].trim());
+      m[2].split(/\s*\*\s*/).filter(Boolean).forEach((b) => expanded.push(`* ${b.trim()}`));
+    } else expanded.push(l);
+  });
+  body = expanded;
+  // Pull the labeled booking fields out of the prose.
+  const details = [];
+  body = body.filter((l) => {
+    for (const f of EVENT_DETAIL_FIELDS) {
+      const m = l.match(f.re);
+      if (m) { details.push({ label: f.label, value: m[1].trim() }); return false; }
+    }
+    return true;
+  });
+  // Prose: paragraphs separated by blank lines, "* item" runs as <ul>.
+  const blocks = [];
+  let para = [];
+  let list = [];
+  const flushPara = () => { if (para.length) { blocks.push(`<p>${linkifyEscaped(esc(para.join(' ')))}</p>`); para = []; } };
+  const flushList = () => { if (list.length) { blocks.push(`<ul>${list.map((i) => `<li>${linkifyEscaped(esc(i))}</li>`).join('')}</ul>`); list = []; } };
+  body.forEach((l) => {
+    if (!l) { flushPara(); flushList(); return; }
+    const bullet = l.match(/^[*•-]\s+(.+)$/);
+    if (bullet) { flushPara(); list.push(bullet[1].trim()); }
+    else { flushList(); para.push(l); }
+  });
+  flushPara(); flushList();
+  const detailsHtml = details.length ? `<div class="event-details">${details.map((d) => {
+    const isUrl = /^(https?:\/\/|www\.)/i.test(d.value);
+    const shown = d.label === 'Reschedule / cancel' && isUrl
+      ? `<a href="${esc(d.value.startsWith('www.') ? 'https://' + d.value : d.value)}" target="_blank" rel="noopener">Open link</a>`
+      : isUrl
+        ? linkifyEscaped(esc(d.value))
+        : esc(d.value);
+    return `<div class="event-detail"><span>${esc(d.label)}</span><strong>${shown}</strong></div>`;
+  }).join('')}</div>` : '';
+  return blocks.join('') + detailsHtml;
+}
+
 // Event detail popup body (pure — tested in test-calendar-grid.mjs).
 // Shows everything Google knows about the event: when, what it's
 // about, who's invited, and the Meet / Calendar links. Descriptions
 // are escaped as plain text — Google descriptions can carry HTML.
 function googleEventDetailHtml(ev) {
   const when = `${fmtDate(ev.start)}${ev.end ? ' – ' + fmtDate(ev.end) : ''}`;
-  const desc = (ev.description || '').trim();
-  const attendees = (ev.attendees || []).filter(Boolean);
+  // Google adds a @group.calendar.google.com pseudo-attendee for the
+  // calendar itself — not a person, so it never shows.
+  const attendees = [...new Set((ev.attendees || []).filter((a) => a && !String(a).toLowerCase().endsWith('@group.calendar.google.com')))];
   return `<p class="muted">${esc(when)}</p>
-    ${desc ? `<p>${esc(desc)}</p>` : '<p class="muted">No description.</p>'}
-    ${attendees.length ? `<p><strong>Attendees</strong><br>${attendees.map((a) => esc(a)).join('<br>')}</p>` : ''}
+    <div class="event-desc">${formatEventDescription(ev.description)}</div>
+    ${attendees.length ? `<h3 class="event-h">Attendees</h3><p>${attendees.map((a) => esc(a)).join('<br>')}</p>` : ''}
     <div class="modal-actions">
       ${ev.hangoutLink ? `<a class="btn-primary" href="${esc(ev.hangoutLink)}" target="_blank" rel="noopener">Join Meet</a>` : ''}
       ${ev.htmlLink ? `<a class="btn-secondary" href="${esc(ev.htmlLink)}" target="_blank" rel="noopener">Open in Google Calendar</a>` : ''}

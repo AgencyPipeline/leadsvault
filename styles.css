@@ -188,6 +188,17 @@ tr:hover td { background: #fafafa; }
 .cal-chip-activity { background: #e5e7eb; color: #374151; cursor: default; }
 .cal-chip-hidden { display: none; }
 .cal-expanded .cal-chip-hidden { display: block; }
+
+/* Calendar event detail popup */
+.event-desc p { margin: 0 0 10px; font-size: 14px; line-height: 1.5; }
+.event-desc ul { margin: 0 0 10px; padding-left: 20px; font-size: 14px; line-height: 1.5; }
+.event-desc a { color: var(--accent); }
+.event-details { margin: 4px 0 10px; border-top: 1px solid var(--line); }
+.event-detail { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.event-detail span { color: var(--muted); flex-shrink: 0; }
+.event-detail strong { font-weight: 600; text-align: right; overflow-wrap: anywhere; }
+.event-detail a { color: var(--accent); }
+.event-h { font-size: 14px; margin: 14px 0 4px; }
 .cal-more { background: none; border: none; font-size: 11px; color: var(--accent); cursor: pointer; padding: 2px 4px; }
 @media (max-width: 820px) {
   .cal-cell { min-height: 64px; padding: 4px 3px; }
