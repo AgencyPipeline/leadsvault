@@ -33,6 +33,34 @@ const isSuperadmin = () => viewer() && viewer().role === 'Superadmin';
 const isAdminOrSuperadmin = () => viewer() && (viewer().role === 'Superadmin' || viewer().role === 'Admin');
 const isManagerOrAbove = () => viewer() && (viewer().role === 'Superadmin' || viewer().role === 'Admin' || viewer().role === 'Manager');
 
+// --- Theme: light (default) + dark, remembered per device. The
+// pre-paint script in index.html sets data-theme before the CSS
+// loads, so there is no flash of the wrong theme; these helpers keep
+// the toggle buttons in sync and persist the choice.
+const THEME_KEY = 'lv_theme';
+function currentTheme() {
+  try { return localStorage.getItem(THEME_KEY) === 'dark' ? 'dark' : 'light'; }
+  catch { return 'light'; }
+}
+function applyTheme(t) {
+  const theme = t === 'dark' ? 'dark' : 'light';
+  const de = typeof document !== 'undefined' ? document.documentElement : null;
+  if (de && de.setAttribute) de.setAttribute('data-theme', theme);
+  try { localStorage.setItem(THEME_KEY, theme); } catch {}
+  updateThemeButtons();
+}
+function updateThemeButtons() {
+  const label = currentTheme() === 'dark' ? '☀ Light' : '☾ Dark';
+  document.querySelectorAll('.js-theme-toggle').forEach((b) => { b.textContent = label; });
+}
+function toggleTheme() { applyTheme(currentTheme() === 'dark' ? 'light' : 'dark'); }
+
+// --- NEW marking: a lead is "new" while it is freshly arrived or
+// still sitting in New status. The badge clears the moment its status
+// moves off New.
+function isNewLead(l) { return !!l && (!!l.isNew || l.leadStatus === 'New'); }
+function newBadgeHtml() { return '<span class="pill new-pill">NEW</span>'; }
+
 let leadsCache = [];
 let leadsView = 'all';
 let leadsMode = 'table';
@@ -58,11 +86,13 @@ async function api(path, method = 'GET', body) {
 
 // --- Auth ------------------------------------------------------------
 async function showLogin() {
+  updateThemeButtons();
   $('#login-view').hidden = false;
   $('#main-view').hidden = true;
 }
 
 async function showApp() {
+  updateThemeButtons();
   $('#login-view').hidden = true;
   $('#main-view').hidden = false;
   const v = viewer();
@@ -132,6 +162,10 @@ $('#btn-logout').addEventListener('click', async () => {
   location.hash = '';
   showLogin();
 });
+
+// Theme toggle — one button in the topbar, one on the login screen;
+// both carry .js-theme-toggle and stay in sync via applyTheme.
+document.querySelectorAll('.js-theme-toggle').forEach((b) => b.addEventListener('click', toggleTheme));
 
 // --- Router ----------------------------------------------------------
 function currentRoute() {
@@ -259,10 +293,105 @@ function selectOptions(list, current) {
   return opts.map((v) => `<option value="${esc(v)}" ${v === current ? 'selected' : ''}>${esc(v)}</option>`).join('');
 }
 
+// --- Dashboard (Pipeline layout) — pure helpers, tested in
+// test-dashboard.mjs. Every number comes from the lead rows the
+// Worker returns; this ERP holds lead data only, so no ad-spend
+// figure is ever invented.
+let dashPeriod = 30; // days shown: 7 / 30 / 90
+const OPEN_STAGES = ['New', 'Contacted', 'Discovery call', 'Proposal', 'Negotiation'];
+// IST calendar-day key (YYYY-MM-DD). firstContactAt is UTC ISO; a UTC
+// bucket would put a 2am-IST lead on the previous day.
+function istDayKey(ms) {
+  return new Date(ms).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+}
+function inPeriod(iso, days, nowMs) {
+  if (!iso) return false;
+  const t = new Date(iso).getTime();
+  return !isNaN(t) && t >= nowMs - days * 86400000 && t <= nowMs;
+}
+// ₹1.9 L / ₹67k / ₹752 — the reference dashboard's compact money form.
+function fmtINR(n) {
+  const v = Math.round(Number(n) || 0);
+  if (v >= 100000) return '₹' + ((v / 100000).toFixed(1).replace(/\.0$/, '')) + ' L';
+  if (v >= 1000) return '₹' + ((v / 1000).toFixed(1).replace(/\.0$/, '')) + 'k';
+  return '₹' + v.toLocaleString('en-IN');
+}
+// Open deal value: deal values on stages that can still close.
+function openPipelineValue(leads) {
+  return (leads || []).reduce((a, l) => a + (OPEN_STAGES.includes(l.dealStage) ? (Number(l.dealValue) || 0) : 0), 0);
+}
+// Leads → Qualified → Calls booked → Won, with each step as a share
+// of the previous step (— when there is nothing to convert from).
+function funnelStats(leads) {
+  const list = leads || [];
+  const total = list.length;
+  const qualified = list.filter((l) => l.leadStatus === 'Qualified').length;
+  const callBooked = list.filter((l) => l.aiStatus === 'Call booked').length;
+  const won = list.filter((l) => l.dealStage === 'Won').length;
+  const pct = (n, m) => (m ? Math.round((n / m) * 100) : null);
+  return { total, qualified, callBooked, won, qualifiedPct: pct(qualified, total), callBookedPct: pct(callBooked, qualified), wonPct: pct(won, callBooked) };
+}
+function sourceStats(leads) {
+  const map = {};
+  for (const l of leads || []) {
+    const s = l.source || 'Other';
+    const row = map[s] || (map[s] = { source: s, leads: 0, qualified: 0, pipeline: 0 });
+    row.leads += 1;
+    if (l.leadStatus === 'Qualified') row.qualified += 1;
+    if (OPEN_STAGES.includes(l.dealStage)) row.pipeline += Number(l.dealValue) || 0;
+  }
+  return Object.values(map).sort((a, b) => b.pipeline - a.pipeline || b.leads - a.leads);
+}
+// One bucket per day in the period (oldest → newest), counting all
+// leads and qualified leads by first-contact day.
+function dailySeries(leads, days, nowMs) {
+  const buckets = new Map();
+  for (let i = days - 1; i >= 0; i--) {
+    const key = istDayKey(nowMs - i * 86400000);
+    buckets.set(key, { date: key, total: 0, qualified: 0 });
+  }
+  for (const l of leads || []) {
+    if (!l.firstContactAt) continue;
+    const b = buckets.get(istDayKey(new Date(l.firstContactAt).getTime()));
+    if (!b) continue;
+    b.total += 1;
+    if (l.leadStatus === 'Qualified') b.qualified += 1;
+  }
+  return [...buckets.values()];
+}
+// Two-line SVG chart (grey = all leads, blue + fill = qualified).
+// Pure string output — no chart library, no network.
+function dailyChartSvg(series) {
+  if (!series || !series.length) return '';
+  const W = 600, H = 200, PL = 34, PB = 22, PT = 10, PR = 8;
+  const max = Math.max(1, ...series.map((d) => d.total));
+  const x = (i) => PL + (series.length <= 1 ? 0 : (i * (W - PL - PR)) / (series.length - 1));
+  const y = (v) => PT + (1 - v / max) * (H - PB - PT);
+  const line = (key) => series.map((d, i) => `${i === 0 ? 'M' : 'L'}${x(i).toFixed(1)},${y(d[key]).toFixed(1)}`).join(' ');
+  const area = `${line('qualified')} L${x(series.length - 1).toFixed(1)},${y(0).toFixed(1)} L${x(0).toFixed(1)},${y(0).toFixed(1)} Z`;
+  const label = (d) => new Date(d.date + 'T00:00:00+05:30').toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'Asia/Kolkata' });
+  const mid = Math.floor((series.length - 1) / 2);
+  const gridVals = [0, Math.ceil(max / 2), max];
+  return `<svg class="dash-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Leads and qualified leads per day">${gridVals.map((v) => `<line x1="${PL}" y1="${y(v)}" x2="${W - PR}" y2="${y(v)}" class="chart-grid"/><text x="${PL - 6}" y="${y(v) + 4}" class="chart-axis" text-anchor="end">${v}</text>`).join('')}<path d="${area}" class="chart-area"/><path d="${line('total')}" class="chart-line-all" fill="none"/><path d="${line('qualified')}" class="chart-line-qual" fill="none"/><text x="${x(0)}" y="${H - 6}" class="chart-axis">${esc(label(series[0]))}</text><text x="${x(mid)}" y="${H - 6}" class="chart-axis" text-anchor="middle">${esc(label(series[mid]))}</text><text x="${x(series.length - 1)}" y="${H - 6}" class="chart-axis" text-anchor="end">${esc(label(series[series.length - 1]))}</text></svg>`;
+}
+
 // --- Dashboard -------------------------------------------------------
 async function renderDashboard(view) {
   // Pipeline data feeds the Deal funnel card (stage counts + conversions).
+  // The full scoped lead list feeds the period stats (hero KPIs, daily
+  // chart, funnel, sources) — the Worker has no daily-series endpoint
+  // and this is frontend-only by design.
   const [d, pipe] = await Promise.all([api('/api/dashboard', 'GET'), api('/api/pipeline', 'GET')]);
+  const allLeads = await loadLeads(true);
+  const nowMs = Date.now();
+  const periodLeads = allLeads.filter((l) => inPeriod(l.firstContactAt, dashPeriod, nowMs));
+  const f = funnelStats(periodLeads);
+  const pipeValue = openPipelineValue(periodLeads);
+  const srcStats = sourceStats(periodLeads);
+  const series = dailySeries(periodLeads, dashPeriod, nowMs);
+  const totalPipe = srcStats.reduce((a, s) => a + s.pipeline, 0);
+  const openDeals = periodLeads.filter((l) => OPEN_STAGES.includes(l.dealStage)).length;
+  const pctLabel = (p) => (p === null ? '—' : `${p}%`);
   const k = d.kpis;
   const todayStr = new Date().toISOString().slice(0, 10);
   const dueHtml = (d.dueLeads || []).map((l) => {
@@ -276,8 +405,34 @@ async function renderDashboard(view) {
   }).join('') || '<p class="muted">Nothing due.</p>';
   const unschedHtml = (d.unscheduledLeads || []).map((l) => leadRow(l)).join('') || '<p class="muted">Everyone has a follow-up set.</p>';
   view.innerHTML = `
-    <h1>Dashboard</h1>
-    <p class="sub">WhatsApp + form leads, 26 Nov 2026 onwards. Last sync: ${d.sync && d.sync.lastSyncAt ? fmtDate(d.sync.lastSyncAt) : 'never'}${d.sync && d.sync.pendingPush ? ` · ${d.sync.pendingPush} lead(s) with local edits waiting to push` : ''} · Tap a number to open those leads.</p>
+    <div class="dash-head">
+      <div>
+        <h1>Dashboard</h1>
+        <p class="sub">WhatsApp + form leads, 26 Nov 2026 onwards · Last sync: ${d.sync && d.sync.lastSyncAt ? fmtDate(d.sync.lastSyncAt) : 'never'}${d.sync && d.sync.pendingPush ? ` · ${d.sync.pendingPush} lead(s) with local edits waiting to push` : ''}</p>
+      </div>
+      <div class="period-toggle" role="group" aria-label="Period">${[7, 30, 90].map((n) => `<button class="period-btn ${dashPeriod === n ? 'active' : ''}" data-period="${n}">${n} days</button>`).join('')}</div>
+    </div>
+    <div class="kpi-grid kpi-hero">
+      <div class="kpi" data-hero="total"><div class="kpi-num">${f.total}</div><div class="kpi-label">Leads</div><div class="muted">${(f.total / dashPeriod).toFixed(1)} per day</div></div>
+      <div class="kpi" data-hero="qualified"><div class="kpi-num">${f.qualified}</div><div class="kpi-label">Qualified leads</div><div class="muted">${pctLabel(f.qualifiedPct)} of leads qualify</div></div>
+      <div class="kpi" data-hero="callBooked"><div class="kpi-num">${f.callBooked}</div><div class="kpi-label">Calls booked</div><div class="muted">${pctLabel(f.callBookedPct)} of qualified</div></div>
+      <div class="kpi" data-hero="won"><div class="kpi-num">${f.won}</div><div class="kpi-label">Won</div><div class="muted">${pctLabel(f.wonPct)} of calls booked</div></div>
+      <div class="kpi kpi-pipeline" data-hero="pipeline"><div class="kpi-num">${fmtINR(pipeValue)}</div><div class="kpi-label">Pipeline</div><div class="muted">${openDeals} open deals</div></div>
+    </div>
+    <div class="dash-grid">
+      <div class="card"><h2>Leads and qualified leads per day</h2><div class="chart-legend"><span class="legend-qual">— Qualified</span><span class="legend-all">— All leads</span></div>${dailyChartSvg(series)}</div>
+      <div class="card"><h2>Funnel</h2>${[
+        ['Leads', f.total, ''],
+        ['Qualified', f.qualified, f.qualifiedPct === null ? '' : `${f.qualifiedPct}% of leads`],
+        ['Calls booked', f.callBooked, f.callBookedPct === null ? '' : `${f.callBookedPct}% of qualified`],
+        ['Won', f.won, f.wonPct === null ? '' : `${f.wonPct}% of calls booked`],
+      ].map(([label, n, note]) => `<div class="funnel-step"><div class="funnel-row"><span>${label}</span><strong>${n}</strong></div><div class="funnel-track"><div class="funnel-fill" style="width:${f.total ? Math.max(n > 0 ? 3 : 0, Math.round((n / f.total) * 100)) : 0}%"></div></div>${note ? `<div class="muted">${note}</div>` : ''}</div>`).join('')}</div>
+    </div>
+    <div class="dash-grid">
+      <div class="card"><h2>Leads by source</h2><div class="src-table"><div class="src-head"><span>Source</span><span>Leads</span><span>Qualified</span><span>Pipeline</span></div>${srcStats.map((s) => `<div class="src-row"><span>${esc(s.source)}</span><strong>${s.leads}</strong><span>${s.qualified}</span><strong>${fmtINR(s.pipeline)}</strong></div>`).join('') || '<p class="muted">No leads in this period.</p>'}</div></div>
+      <div class="card"><h2>Pipeline by source</h2>${srcStats.filter((s) => s.pipeline > 0).map((s, i) => `<div class="pipe-src"><div class="pipe-src-row"><span>${esc(s.source)}</span><strong>${fmtINR(s.pipeline)} · ${totalPipe ? Math.round((s.pipeline / totalPipe) * 100) : 0}%</strong></div><div class="pipe-track"><div class="pipe-fill pipe-fill-${i % 3}" style="width:${totalPipe ? Math.max(2, Math.round((s.pipeline / totalPipe) * 100)) : 0}%"></div></div></div>`).join('') || '<p class="muted">No pipeline value yet — deal values are still ₹0 for most leads.</p>'}<p class="muted">Pipeline = open deal value by source.</p></div>
+    </div>
+    <h2 class="section-h">All KPIs — tap a number to open those leads</h2>
     <div class="kpi-grid">
       <div class="kpi" data-kpi="total"><div class="kpi-num">${k.total}</div><div class="kpi-label">Total leads</div></div>
       <div class="kpi hot" data-kpi="hot"><div class="kpi-num">${k.hot}</div><div class="kpi-label">Hot</div></div>
@@ -330,14 +485,32 @@ async function renderDashboard(view) {
     if (!t) return;
     goToLeads(t.view, t.aiStatus ? { aiStatus: t.aiStatus } : undefined);
   }));
+  // Period toggle re-renders the hero stats for 7 / 30 / 90 days.
+  view.querySelectorAll('[data-period]').forEach((el) => el.addEventListener('click', () => {
+    dashPeriod = Number(el.dataset.period) || 30;
+    renderDashboard(view);
+  }));
+  // Hero KPI cards open the matching view, like the KPI cards below.
+  const heroTarget = {
+    total: () => goToLeads('all'),
+    qualified: () => goToLeads('all', { status: 'Qualified' }),
+    callBooked: () => goToLeads('all', { aiStatus: 'Call booked' }),
+    won: () => goToLeads('won'),
+    pipeline: () => { location.hash = '#/pipeline'; },
+  };
+  view.querySelectorAll('[data-hero]').forEach((el) => el.addEventListener('click', () => {
+    const fn = heroTarget[el.dataset.hero];
+    if (fn) fn();
+  }));
   // Lead rows on the dashboard open the lead — previously these looked
   // clickable (row-link) but had no handler at all.
   view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
 }
 
 function leadRow(l) {
-  return `<div class="list-item row-link" data-lead="${l.id}">
-    <strong>${esc(l.fullName || 'No name')}</strong> · ${esc(l.whatsappNumber)} ${pillFor(l.tier)}
+  const isNew = isNewLead(l);
+  return `<div class="list-item row-link${isNew ? ' is-new' : ''}" data-lead="${l.id}">
+    <strong>${esc(l.fullName || 'No name')}</strong>${isNew ? ' ' + newBadgeHtml() : ''} · ${esc(l.whatsappNumber)} ${pillFor(l.tier)}
     <div class="muted">${esc(l.business || 'No business')} · ${esc(l.need || 'Need not shared')} · ${esc(l.aiStatus || '')}</div>
     ${l.brief ? `<div class="brief"><span class="flag">${esc(l.briefFlag)}</span> — ${esc(l.brief)}</div>` : ''}
   </div>`;
@@ -638,8 +811,8 @@ async function renderLeads(view) {
   if (leadsMode === 'table') {
     body.innerHTML = `<div class="card"><table>
       <thead><tr><th>Name</th><th>Number</th><th>Business</th><th>Need</th><th>AI status</th><th>Score</th><th>Tier</th><th>Status</th><th>Owner</th><th>Next follow-up</th></tr></thead>
-      <tbody>${list.map((l) => `<tr class="row-link" data-lead="${l.id}">
-        <td><strong>${esc(l.fullName || '—')}</strong></td><td>${esc(l.whatsappNumber)}</td><td>${esc(l.business || '—')}</td>
+      <tbody>${list.map((l) => `<tr class="row-link${isNewLead(l) ? ' row-new' : ''}" data-lead="${l.id}">
+        <td><strong>${esc(l.fullName || '—')}</strong>${isNewLead(l) ? ' ' + newBadgeHtml() : ''}</td><td>${esc(l.whatsappNumber)}</td><td>${esc(l.business || '—')}</td>
         <td>${esc(l.need || '—')}</td><td>${esc(l.aiStatus || '—')}</td><td>${l.score}</td><td>${pillFor(l.tier)}</td>
         <td>${esc(l.leadStatus)}</td><td>${esc(l.owner || '—')}</td><td>${l.nextFollowUp ? esc(l.nextFollowUp.slice(0, 10)) : '—'}</td></tr>`).join('')}</tbody>
     </table>${list.length === 0 ? '<p class="muted">No leads match.</p>' : ''}</div>`;
@@ -656,8 +829,8 @@ async function renderLeads(view) {
     </div>
     <div class="kanban">${Object.entries(cols).map(([stage, items]) => `
       <div class="kanban-col" data-stage="${esc(stage)}"><h3>${esc(stage)} (${items.length})</h3>
-      ${items.map((l) => `<div class="kanban-card row-link" data-lead="${l.id}">
-        <div class="name">${esc(l.fullName || 'No name')}</div>
+      ${items.map((l) => `<div class="kanban-card row-link${isNewLead(l) ? ' is-new' : ''}" data-lead="${l.id}">
+        <div class="name">${esc(l.fullName || 'No name')}${isNewLead(l) ? ' ' + newBadgeHtml() : ''}</div>
         <div class="meta">${esc(l.whatsappNumber)} · ${l.score} · ${esc(l.aiStatus || '')}</div>
         <select data-move="${l.id}" onclick="event.stopPropagation()">${selectOptions(LEAD_STATUSES, l.leadStatus)}</select>
       </div>`).join('')}</div>`).join('')}</div>`;
@@ -680,7 +853,7 @@ async function openLead(id) {
   if (kanbanClickSuppressed()) return;
   const data = await api(`/api/leads/${id}`, 'GET');
   const l = data.lead;
-  $('#lead-modal-title').textContent = `${l.fullName || 'No name'} · ${l.whatsappNumber}`;
+  $('#lead-modal-title').innerHTML = `${esc(l.fullName || 'No name')} · ${esc(l.whatsappNumber)}${isNewLead(l) ? ' ' + newBadgeHtml() : ''}`;
   const team = isManagerOrAbove()
     ? await api('/api/team', 'GET').catch(() => ({ members: [] }))
     : { members: [] };
@@ -826,8 +999,8 @@ async function renderBriefing(view) {
   view.innerHTML = `<h1>Team Briefing</h1>
     <p class="sub">What the team is talking to, in priority order. Every lead ends with the same ask: book a discovery call.</p>` +
     deduped.map(([title, items]) => `<div class="card"><h2>${esc(title)} (${items.length})</h2>
-      ${items.map((l) => `<div class="list-item row-link" data-lead="${l.id}">
-        <strong>${esc(l.fullName || 'No name')}</strong> · ${esc(l.whatsappNumber)} ${pillFor(l.tier)}
+      ${items.map((l) => `<div class="list-item row-link${isNewLead(l) ? ' is-new' : ''}" data-lead="${l.id}">
+        <strong>${esc(l.fullName || 'No name')}</strong>${isNewLead(l) ? ' ' + newBadgeHtml() : ''} · ${esc(l.whatsappNumber)} ${pillFor(l.tier)}
         <div class="muted">${esc(l.business || 'No business')} · ${esc(l.need || 'Need not shared')} · ${esc(l.aiStatus || '')}</div>
         ${l.brief ? `<div class="brief"><span class="flag">${esc(l.briefFlag)}</span> — ${esc(l.brief)}</div>` : ''}
         <div class="muted"><strong>Talk track:</strong> ${esc(talkTrackFor(l))}</div>
@@ -913,8 +1086,8 @@ async function renderPipeline(view) {
         conv = `<div class="muted">Conversion from ${esc(prev)}: ${stageConversion(items.length, m)}</div>`;
       }
       return `<div class="kanban-col" data-stage="${esc(stage)}"><h3>${esc(stage)} (${items.length})</h3>${conv}
-      ${items.map((l) => `<div class="kanban-card row-link" data-lead="${l.id}">
-        <div class="name">${esc(l.fullName || 'No name')}</div>
+      ${items.map((l) => `<div class="kanban-card row-link${isNewLead(l) ? ' is-new' : ''}" data-lead="${l.id}">
+        <div class="name">${esc(l.fullName || 'No name')}${isNewLead(l) ? ' ' + newBadgeHtml() : ''}</div>
         <div class="meta">${esc(l.whatsappNumber)} · ₹${(l.dealValue || 0).toLocaleString('en-IN')} · ${l.score} pts</div>
         <select data-stage="${l.id}" onclick="event.stopPropagation()">${selectOptions(DEAL_STAGES, l.dealStage)}</select>
       </div>`).join('')}</div>`;

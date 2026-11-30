@@ -10,7 +10,52 @@
   --amber: #b7791f;
   --red: #b3261e;
   --radius: 10px;
+  --green: #16a34a;
+  --green-soft: #f0fdf4;
+  --chart-all: #9aa0a6;
+  --chart-qual: #5b8cff;
+  --track: #ececee;
 }
+/* Dark theme — the reference dashboard's near-black panel look.
+   Light stays the default; the toggle flips data-theme on <html>. */
+html[data-theme="dark"] {
+  --accent: #5b8cff;
+  --accent-dark: #bcd0ff;
+  --accent-soft: #1c2942;
+  --ink: #e8eaed;
+  --muted: #9aa0a6;
+  --line: #262b33;
+  --bg: #0b0d10;
+  --card: #15181d;
+  --amber: #e8b34b;
+  --red: #ff7a72;
+  --green-soft: #12291a;
+  --chart-all: #6b7280;
+  --chart-qual: #6d9bff;
+  --track: #23272e;
+}
+/* Components that hardcode white surfaces follow the theme. */
+html[data-theme="dark"] .sidebar,
+html[data-theme="dark"] .login-card,
+html[data-theme="dark"] .modal-card,
+html[data-theme="dark"] .kanban-card,
+html[data-theme="dark"] .cal-cell,
+html[data-theme="dark"] .btn-secondary,
+html[data-theme="dark"] .btn-icon,
+html[data-theme="dark"] .kanban-nav,
+html[data-theme="dark"] .view-tab,
+html[data-theme="dark"] input,
+html[data-theme="dark"] select,
+html[data-theme="dark"] textarea { background: var(--card); color: var(--ink); border-color: var(--line); }
+html[data-theme="dark"] .kanban-col { background: #1c2026; }
+html[data-theme="dark"] .kpi.hot { background: #2a2113; border-color: #6b5a2e; }
+html[data-theme="dark"] tr:hover td { background: #1d2126; }
+html[data-theme="dark"] .btn-primary:hover { background: #3f6fe0; }
+html[data-theme="dark"] .toast { background: #e8eaed; color: #111; }
+html[data-theme="dark"] .cal-today-cell { background: #1c2942; }
+html[data-theme="dark"] .cal-chip-google { background: #1c2942; color: #9db9ff; }
+html[data-theme="dark"] .cal-chip-followup { background: #3a2f10; color: #f3cd6e; }
+html[data-theme="dark"] .cal-chip-activity { background: #23272e; color: #c6cbd2; }
 * { box-sizing: border-box; }
 /* Author display rules beat the browser's built-in [hidden] handling,
    so a hidden element with a display rule still renders. That was the
@@ -204,4 +249,82 @@ tr:hover td { background: #fafafa; }
   .cal-cell { min-height: 64px; padding: 4px 3px; }
   .cal-chip { font-size: 10px; }
   .cal-daynum { font-size: 12px; }
+}
+
+/* --- Pipeline dashboard (v18) --- */
+.dash-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+.dash-head h1 { margin-bottom: 2px; }
+.dash-head .sub { margin-bottom: 0; }
+.period-toggle { display: flex; gap: 6px; flex-shrink: 0; }
+.period-btn { border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 999px; padding: 7px 14px; font-size: 14px; font-weight: 600; }
+.period-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.section-h { font-size: 16px; margin: 22px 0 10px; }
+.kpi-hero { grid-template-columns: repeat(5, 1fr); }
+.kpi-hero .kpi { cursor: pointer; }
+.kpi-hero .kpi:hover { border-color: var(--accent); }
+.kpi-pipeline { border: 1.5px solid var(--accent); background: var(--accent-soft); }
+.kpi-pipeline .kpi-num { color: var(--accent); }
+html[data-theme="dark"] .kpi-pipeline .kpi-num { color: #8fb0ff; }
+.dash-grid { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; margin-bottom: 16px; }
+.dash-grid .card { margin-bottom: 0; }
+.chart-legend { display: flex; gap: 16px; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+.legend-qual { color: var(--chart-qual); font-weight: 600; }
+.legend-all { color: var(--chart-all); font-weight: 600; }
+.dash-chart { width: 100%; height: auto; display: block; }
+.chart-grid { stroke: var(--line); stroke-width: 1; }
+.chart-axis { fill: var(--muted); font-size: 11px; }
+.chart-area { fill: var(--accent-soft); opacity: .7; }
+.chart-line-all { stroke: var(--chart-all); stroke-width: 1.5; }
+.chart-line-qual { stroke: var(--chart-qual); stroke-width: 2; }
+.funnel-step { margin-bottom: 14px; }
+.funnel-step:last-child { margin-bottom: 0; }
+.funnel-row { display: flex; justify-content: space-between; font-size: 14px; margin-bottom: 4px; }
+.funnel-track { background: var(--track); border-radius: 999px; height: 12px; overflow: hidden; }
+.funnel-fill { background: var(--accent); height: 100%; border-radius: 999px; }
+.src-table { display: flex; flex-direction: column; }
+.src-head, .src-row { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; gap: 8px; padding: 9px 2px; align-items: center; }
+.src-head { font-size: 12px; text-transform: uppercase; letter-spacing: .4px; color: var(--muted); border-bottom: 1px solid var(--line); padding-top: 0; }
+.src-row { border-bottom: 1px solid var(--line); font-size: 14px; }
+.src-row:last-child { border-bottom: none; }
+.src-row span, .src-row strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pipe-src { margin-bottom: 14px; }
+.pipe-src:last-of-type { margin-bottom: 4px; }
+.pipe-src-row { display: flex; justify-content: space-between; gap: 10px; font-size: 14px; margin-bottom: 4px; }
+.pipe-track { background: var(--track); border-radius: 999px; height: 8px; overflow: hidden; }
+.pipe-fill { height: 100%; border-radius: 999px; background: var(--accent); }
+.pipe-fill-1 { background: #e8b34b; }
+.pipe-fill-2 { background: #34a853; }
+
+/* --- NEW marking (v18) --- */
+.pill.new-pill { background: var(--green); color: #fff; }
+.list-item.is-new { border-left: 3px solid var(--green); padding-left: 10px; }
+.kanban-card.is-new { border-left: 4px solid var(--green); }
+tr.row-new td { background: var(--green-soft); }
+tr.row-new:hover td { background: var(--green-soft); }
+
+/* --- Mobile optimization (v18) --- */
+@media (max-width: 820px) {
+  /* Search gets its own full-width row under the button row. */
+  .topbar #global-search { order: 5; flex: 1 1 100%; max-width: none; }
+  .topbar h1, .topbar .btn-secondary, .topbar .btn-primary { flex: 0 0 auto; }
+  /* 16px form controls stop iOS auto-zooming on every tap. */
+  input, select, textarea { font-size: 16px; }
+  /* Tab bars scroll sideways instead of wrapping into several rows. */
+  .view-tabs { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; padding-bottom: 4px; }
+  .view-tab { flex-shrink: 0; }
+  /* Kanban snaps column-to-column, next column peeking in. */
+  .kanban { scroll-snap-type: x mandatory; }
+  .kanban-col { scroll-snap-align: start; flex-basis: 82vw; }
+  /* Hero KPIs: two across, Pipeline card full width. */
+  .kpi-hero { grid-template-columns: 1fr 1fr; }
+  .kpi-hero .kpi-pipeline { grid-column: 1 / -1; }
+  .dash-grid { grid-template-columns: 1fr; }
+  .dash-head { flex-direction: column; }
+  /* Bottom-sheet modals + home-indicator safe area. */
+  .modal { align-items: flex-end; padding: 0; }
+  .modal-card { border-radius: 16px 16px 0 0; max-height: 92dvh; overflow-y: auto; padding-bottom: calc(18px + env(safe-area-inset-bottom)); }
+  .content { padding-bottom: calc(32px + env(safe-area-inset-bottom)); }
+  .toast { bottom: calc(20px + env(safe-area-inset-bottom)); }
+  /* Source rows keep all four columns without sideways scrolling. */
+  .src-head, .src-row { font-size: 13px; gap: 6px; }
 }
