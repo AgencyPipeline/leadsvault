@@ -13,7 +13,7 @@ const NEXT_ACTIONS = ['Call', 'WhatsApp message', 'Send proposal', 'Book discove
 const DEAL_STAGES = ['New', 'Contacted', 'Discovery call', 'Proposal', 'Negotiation', 'Won', 'Lost'];
 // Conversion chain for the deal funnel (Lost is terminal, not a step).
 const FUNNEL_CHAIN = ['New', 'Contacted', 'Discovery call', 'Proposal', 'Negotiation', 'Won'];
-const ROLES = ['Admin', 'Manager', 'Closer'];
+const ROLES = ['Admin', 'Manager', 'Closer', 'Pre-qualifier'];
 const DEPARTMENTS = ['Closing', 'Pre-qualification', 'Operations', 'Management'];
 
 const $ = (s) => document.querySelector(s);
@@ -60,10 +60,18 @@ async function showApp() {
     el.style.display = v && v.role === 'Admin' ? '' : 'none';
   });
   // The Activity Log is Admin + Manager only (server enforces too);
-  // closers never see it, so hide the nav item for them.
+  // closers and pre-qualifiers never see it, so hide the nav item
+  // for them.
   document.querySelectorAll('[data-admin-manager-only]').forEach((el) => {
-    el.style.display = v && v.role !== 'Closer' ? '' : 'none';
+    el.style.display = v && (v.role === 'Admin' || v.role === 'Manager') ? '' : 'none';
   });
+  // Closers and pre-qualifiers work queues — they never add leads or
+  // sync the sheet (the server enforces it too); hide the buttons.
+  const canWrite = v && (v.role === 'Admin' || v.role === 'Manager');
+  $('#btn-add-lead').style.display = canWrite ? '' : 'none';
+  $('#btn-sync').style.display = canWrite ? '' : 'none';
+  // A pre-qualifier opens straight onto their queue (unassigned leads).
+  if (v && v.role === 'Pre-qualifier') leadsView = 'prequal';
   route();
 }
 
@@ -113,9 +121,14 @@ function currentRoute() {
 }
 
 document.querySelectorAll('#nav .nav-item').forEach((btn) => {
-  btn.addEventListener('click', () => { location.hash = '#/' + btn.dataset.route; });
+  btn.addEventListener('click', () => { document.body.classList.remove('sidebar-open'); location.hash = '#/' + btn.dataset.route; });
 });
 window.addEventListener('hashchange', route);
+
+// Mobile drawer: hamburger toggles the sidebar, tapping the backdrop
+// (or picking a nav item) closes it.
+$('#btn-menu').addEventListener('click', () => document.body.classList.toggle('sidebar-open'));
+$('#sidebar-backdrop').addEventListener('click', () => document.body.classList.remove('sidebar-open'));
 
 $('#global-search').addEventListener('input', (e) => {
   leadsFilters.search = e.target.value;
@@ -384,8 +397,16 @@ async function openLead(id) {
     ? await api('/api/team', 'GET').catch(() => ({ members: [] }))
     : { members: [] };
   const ownerOptions = ['<option value="">Unassigned</option>'].concat(team.members.map((m) => `<option value="${esc(m.name)}" ${m.name === l.owner ? 'selected' : ''}>${esc(m.name)}</option>`)).join('');
-  $('#lead-modal-body').innerHTML = `
-    <div class="brief"><span class="flag">${esc(l.briefFlag)}</span> — ${esc(l.brief || 'Brief pending.')}</div>
+  // A pre-qualifier sees a slim form: only Qualified / Not qualified +
+  // Reason. Every other field is Admin/Manager/Closer territory, and
+  // the server rejects anything else from this role anyway.
+  const isPrequal = viewer() && viewer().role === 'Pre-qualifier';
+  const formHtml = isPrequal ? `
+    <div class="form-grid">
+      ${fieldRow('Lead status', `<select id="lm-status"><option value="Qualified" ${l.leadStatus === 'Qualified' ? 'selected' : ''}>Qualified</option><option value="Disqualified" ${l.leadStatus === 'Disqualified' ? 'selected' : ''}>Not qualified</option></select>`)}
+      ${fieldRow('Reason', `<select id="lm-reason"><option value="">—</option>${selectOptions(REASONS, l.reason)}</select>`)}
+    </div>
+    <p class="muted">As a pre-qualifier you can only mark this lead Qualified / Not qualified and set the reason. Your decision is recorded with your name and time in the lead's Timeline (visible to Admin/Manager).</p>` : `
     <div class="form-grid">
       ${fieldRow('Full name', `<input id="lm-name" value="${esc(l.fullName)}">`)}
       ${fieldRow('Business', `<input id="lm-business" value="${esc(l.business)}">`)}
@@ -403,18 +424,21 @@ async function openLead(id) {
       ${fieldRow('Contact attempts', `<input id="lm-attempts" type="number" min="0" value="${l.contactAttempts || 0}">`)}
       <div class="full">${fieldRow('Last AI message', `<textarea id="lm-msg" rows="3">${esc(l.lastAiMessage)}</textarea>`)}</div>
       <div class="full">${fieldRow('Notes', `<textarea id="lm-notes" rows="3">${esc(l.notes)}</textarea>`)}</div>
-    </div>
+    </div>`;
+  $('#lead-modal-body').innerHTML = `
+    <div class="brief"><span class="flag">${esc(l.briefFlag)}</span> — ${esc(l.brief || 'Brief pending.')}</div>
+    ${formHtml}
     <p class="muted">Score ${l.score} · ${esc(l.tier)} · First contact ${fmtDate(l.firstContactAt)} · Last activity ${fmtDate(l.lastActivityAt)} · Sheet row ${l.sheetRow || '—'}${l.pendingPush ? ' · <strong>Has local edits waiting to push</strong>' : ''}</p>
     <div class="modal-actions">
       <button id="lm-save" class="btn-primary">Save</button>
       <button id="lm-brief" class="btn-secondary">Regenerate brief</button>
       ${viewer() && viewer().role === 'Admin' ? '<button id="lm-delete" class="btn-danger">Delete lead</button>' : ''}
     </div>
-    ${viewer() && viewer().role !== 'Closer' ? '<div id="lm-timeline"><h3>Timeline</h3><p class="muted">Loading…</p></div>' : ''}`;
+    ${viewer() && (viewer().role === 'Admin' || viewer().role === 'Manager') ? '<div id="lm-timeline"><h3>Timeline</h3><p class="muted">Loading…</p></div>' : ''}`;
   $('#lead-modal').hidden = false;
   // Per-lead timeline (Admin/Manager only — the endpoint is closed to
-  // closers, so they get no Timeline section at all).
-  if (viewer() && viewer().role !== 'Closer') {
+  // closers and pre-qualifiers, so they get no Timeline section at all).
+  if (viewer() && (viewer().role === 'Admin' || viewer().role === 'Manager')) {
     api(`/api/activity-log?lead_id=${id}&limit=100`, 'GET').then((data) => {
       const el = $('#lm-timeline');
       if (!el) return;
@@ -431,15 +455,20 @@ async function openLead(id) {
   }
   $('#lm-save').addEventListener('click', async () => {
     try {
-      await api(`/api/leads/${id}`, 'PATCH', {
-        fullName: $('#lm-name').value, business: $('#lm-business').value,
-        source: $('#lm-source').value, need: $('#lm-need').value, aiStatus: $('#lm-ai').value,
-        leadStatus: $('#lm-status').value, reason: $('#lm-reason').value, owner: $('#lm-owner').value,
-        nextAction: $('#lm-action').value, actionDue: $('#lm-actiondue').value, nextFollowUp: $('#lm-followup').value,
-        dealStage: $('#lm-stage').value, dealValue: Number($('#lm-value').value) || 0,
-        contactAttempts: Number($('#lm-attempts').value) || 0,
-        lastAiMessage: $('#lm-msg').value, notes: $('#lm-notes').value,
-      });
+      // A pre-qualifier sends only the qualification decision; the
+      // server rejects anything else from this role.
+      const patch = isPrequal
+        ? { leadStatus: $('#lm-status').value, reason: $('#lm-reason').value }
+        : {
+          fullName: $('#lm-name').value, business: $('#lm-business').value,
+          source: $('#lm-source').value, need: $('#lm-need').value, aiStatus: $('#lm-ai').value,
+          leadStatus: $('#lm-status').value, reason: $('#lm-reason').value, owner: $('#lm-owner').value,
+          nextAction: $('#lm-action').value, actionDue: $('#lm-actiondue').value, nextFollowUp: $('#lm-followup').value,
+          dealStage: $('#lm-stage').value, dealValue: Number($('#lm-value').value) || 0,
+          contactAttempts: Number($('#lm-attempts').value) || 0,
+          lastAiMessage: $('#lm-msg').value, notes: $('#lm-notes').value,
+        };
+      await api(`/api/leads/${id}`, 'PATCH', patch);
       toast('Lead saved.');
       $('#lead-modal').hidden = true;
       route();
@@ -625,17 +654,89 @@ async function renderActivities(view) {
 }
 
 // --- Calendar --------------------------------------------------------
+// Month navigation state (YYYY-MM). Google events are Admin/Manager
+// only; the endpoint answers configured:false until the Calendar OAuth
+// step is done, so the UI says so plainly instead of failing.
+let calendarMonth = new Date().toISOString().slice(0, 7);
+
 async function renderCalendar(view) {
-  const month = new Date().toISOString().slice(0, 7);
-  const data = await api(`/api/calendar?month=${month}`, 'GET');
+  const data = await api(`/api/calendar?month=${calendarMonth}`, 'GET');
+  const isPrivileged = viewer() && (viewer().role === 'Admin' || viewer().role === 'Manager');
+  let gcalHtml = '';
+  if (isPrivileged) {
+    try {
+      const g = await api(`/api/calendar/google?month=${calendarMonth}`, 'GET');
+      if (!g.configured) {
+        gcalHtml = `<div class="card"><h2>Google Calendar — not connected</h2><p class="muted">${esc(g.reason || 'Google Calendar is not connected yet.')}</p></div>`;
+      } else {
+        gcalHtml = `<div class="card"><h2>Google Calendar (${g.events.length} event${g.events.length === 1 ? '' : 's'})</h2>
+          ${g.events.map((e) => `<div class="list-item"><strong>${esc(e.summary)}</strong> · ${fmtDate(e.start)}${e.end ? ' – ' + fmtDate(e.end) : ''}${e.htmlLink ? ` · <a href="${esc(e.htmlLink)}" target="_blank" rel="noopener">Open in Google Calendar</a>` : ''}</div>`).join('') || '<p class="muted">No Google events this month.</p>'}</div>`;
+      }
+    } catch (e) {
+      gcalHtml = `<div class="card"><h2>Google Calendar</h2><p class="error">${esc(e.message)}</p></div>`;
+    }
+  }
   const days = Object.keys(data.days).sort();
-  view.innerHTML = `<h1>Calendar — ${month}</h1><p class="sub">Follow-ups and activities by due date.</p>
+  const [y, m] = calendarMonth.split('-').map(Number);
+  const prev = new Date(Date.UTC(y, m - 2, 1)).toISOString().slice(0, 7);
+  const next = new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 7);
+  const monthLabel = new Date(Date.UTC(y, m - 1, 1)).toLocaleString('en-IN', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+  view.innerHTML = `<h1>Calendar — ${esc(monthLabel)}</h1><p class="sub">Follow-ups and activities by due date.</p>
+    <div class="view-tabs">
+      <button class="view-tab" id="cal-prev">← Previous month</button>
+      <button class="view-tab" id="cal-today">This month</button>
+      <button class="view-tab" id="cal-next">Next month →</button>
+      ${isPrivileged ? '<button class="view-tab" id="cal-gcreate">+ Add Google event</button>' : ''}
+    </div>
+    <div id="cal-gcreate-form"></div>
+    ${gcalHtml}
     ${days.length === 0 ? '<div class="card"><p class="muted">Nothing scheduled this month.</p></div>' : ''}
     ${days.map((d) => `<div class="card"><h2>${esc(d)}</h2>${data.days[d].map((ev) => {
       if (ev.lead) return `<div class="list-item row-link" data-lead="${ev.lead.id}">Follow-up — <strong>${esc(ev.lead.fullName || ev.lead.whatsappNumber)}</strong> · ${esc(ev.lead.aiStatus || '')}</div>`;
       return `<div class="list-item">${esc(ev.type)} — <strong>${esc(ev.activity.title)}</strong>${ev.activity.due_date ? ' · ' + esc(ev.activity.due_date.slice(0, 10)) : ''}</div>`;
     }).join('')}</div>`).join('')}`;
+  view.querySelector('#cal-prev').addEventListener('click', () => { calendarMonth = prev; renderCalendar(view); });
+  view.querySelector('#cal-next').addEventListener('click', () => { calendarMonth = next; renderCalendar(view); });
+  view.querySelector('#cal-today').addEventListener('click', () => { calendarMonth = new Date().toISOString().slice(0, 7); renderCalendar(view); });
+  const gcBtn = view.querySelector('#cal-gcreate');
+  if (gcBtn) gcBtn.addEventListener('click', () => openGoogleEventForm(view));
   view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
+}
+
+// Create a Google Calendar event (Admin/Manager). The Worker mirrors it
+// as an ERP activity on the chosen lead, so the two sides stay in step.
+async function openGoogleEventForm(view) {
+  const leads = await loadLeads();
+  const box = view.querySelector('#cal-gcreate-form');
+  box.innerHTML = `<div class="card"><h2>Add Google event</h2>
+    <p class="muted">Creates the event on the team's Google Calendar and mirrors it as an ERP activity on the lead.</p>
+    <div class="form-grid">
+      <div>${fieldRow('Title', '<input id="ge-title" placeholder="Discovery call with Kate">')}</div>
+      <div>${fieldRow('Lead', `<select id="ge-lead"><option value="">—</option>${leads.map((l) => `<option value="${l.id}">${esc(l.fullName || l.whatsappNumber)}</option>`).join('')}</select>`)}</div>
+      <div>${fieldRow('Start', '<input id="ge-start" type="datetime-local">')}</div>
+      <div>${fieldRow('End', '<input id="ge-end" type="datetime-local">')}</div>
+      <div class="full">${fieldRow('Description', '<input id="ge-desc">')}</div>
+      <div class="full">${fieldRow('Attendees (emails, comma-separated)', '<input id="ge-att" placeholder="client@company.com">')}</div>
+    </div>
+    <button id="ge-save" class="btn-primary" style="width:auto;">Create Google event</button></div>`;
+  box.querySelector('#ge-save').addEventListener('click', async () => {
+    const title = box.querySelector('#ge-title').value.trim();
+    const start = box.querySelector('#ge-start').value;
+    const end = box.querySelector('#ge-end').value;
+    if (!title || !start || !end) { toast('Title, start and end are required.'); return; }
+    try {
+      const toISO = (v) => new Date(v).toISOString();
+      await api('/api/calendar/google/events', 'POST', {
+        summary: title,
+        description: box.querySelector('#ge-desc').value,
+        start: toISO(start), end: toISO(end),
+        attendees: box.querySelector('#ge-att').value.split(',').map((s) => s.trim()).filter(Boolean),
+        leadId: box.querySelector('#ge-lead').value || null,
+      });
+      toast('Google event created.');
+      renderCalendar(view);
+    } catch (e) { toast(e.message); }
+  });
 }
 
 // --- Reports ---------------------------------------------------------
@@ -656,7 +757,7 @@ async function renderReports(view) {
 // --- Team ------------------------------------------------------------
 async function renderTeam(view) {
   const data = await api('/api/team', 'GET');
-  view.innerHTML = `<h1>Team</h1><p class="sub">Only the admin sees this. Closers log in with their email + code and see only their own assigned leads.</p>
+  view.innerHTML = `<h1>Team</h1><p class="sub">Only the admin sees this. Closers log in with their email + code and see only their own assigned leads; pre-qualifiers see only the unassigned queue and can only mark leads Qualified / Not qualified.</p>
     <div class="card"><h2>Add team member</h2>
       <div class="form-grid">
         <div>${fieldRow('Name', '<input id="tm-name">')}</div>
