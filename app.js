@@ -729,8 +729,10 @@ async function openLead(id) {
     <div class="modal-actions">
       <button id="lm-save" class="btn-primary">Save</button>
       <button id="lm-brief" class="btn-secondary">Regenerate brief</button>
+      <button id="lm-meet-btn" class="btn-secondary">Schedule meet</button>
       ${isAdminOrSuperadmin() ? '<button id="lm-delete" class="btn-danger">Delete lead</button>' : ''}
     </div>
+    <div id="lm-meet"></div>
     ${isManagerOrAbove() ? '<div id="lm-timeline"><h3>Timeline</h3><p class="muted">Loading…</p></div>' : ''}`;
   $('#lead-modal').hidden = false;
   // Per-lead timeline (Superadmin/Admin/Manager only — the endpoint
@@ -779,6 +781,25 @@ async function openLead(id) {
   if (del) del.addEventListener('click', async () => {
     if (!confirm('Delete this lead? This cannot be undone.')) return;
     try { await api(`/api/leads/${id}`, 'DELETE'); toast('Lead deleted.'); $('#lead-modal').hidden = true; route(); } catch (e) { toast(e.message); }
+  });
+  // Schedule a meet for this lead (every role — a closer only ever
+  // opens leads assigned to them, a pre-qualifier only unassigned
+  // ones, and the server enforces the same rule). Toggles the
+  // scheduler form; on success the Join Meet link stays visible and
+  // the Next follow-up field reflects the meet date (the server
+  // already set it on the lead).
+  $('#lm-meet-btn').addEventListener('click', () => {
+    const box = $('#lm-meet');
+    if (!box) return;
+    if (box.innerHTML) { box.innerHTML = ''; return; }
+    box.innerHTML = `<div class="card"><h3>Schedule meet</h3><p class="muted">Creates a Google Meet on your connected calendar (or the team's calendar) and sets the lead's next follow-up to the meet time.</p>${meetFormHtml({ leadId: id, leadLabel: l.fullName || l.whatsappNumber, titleDefault: `Discovery call with ${l.fullName || l.whatsappNumber}` })}</div>`;
+    bindMeetForm(box, {
+      leadId: id,
+      onScheduled: (res) => {
+        const f = $('#lm-followup');
+        if (f && res.event && res.event.start) f.value = res.event.start.slice(0, 10);
+      },
+    });
   });
 }
 
@@ -971,26 +992,113 @@ async function renderActivities(view) {
 // step is done, so the UI says so plainly instead of failing.
 let calendarMonth = new Date().toISOString().slice(0, 7);
 
+// --- Meeting scheduler (IST) ----------------------------------------
+// All meet times are Asia/Kolkata. The pickers show IST; the event is
+// created with the +05:30 offset (and timeZone Asia/Kolkata on the
+// server), so it lands at the right time in Google Calendar.
+function istParts(d) {
+  const p = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(d);
+  const get = (t) => p.find((x) => x.type === t).value;
+  let hour = get('hour');
+  if (hour === '24') hour = '00'; // some engines report midnight as 24
+  return { date: `${get('year')}-${get('month')}-${get('day')}`, time: `${hour}:${get('minute')}` };
+}
+function nextHourIst() {
+  const p = istParts(new Date(Date.now() + 60 * 60 * 1000));
+  return { date: p.date, time: p.time.slice(0, 2) + ':00' };
+}
+function istRfc3339(date, time) { return `${date}T${time}:00+05:30`; }
+function addMinutesRfc3339(rfc, mins) { return new Date(new Date(rfc).getTime() + mins * 60000).toISOString(); }
+
+// Shared "Schedule a meet" form — used in the lead modal (fixed lead)
+// and the Calendar view (lead picker). Date + time pickers, duration
+// (default 30 min). Submits to POST /api/calendar/google/events,
+// which creates the Google Meet, mirrors an activity on the lead and
+// sets the lead's next follow-up.
+function meetFormHtml({ leadOptionsHtml, leadLabel, titleDefault }) {
+  const d = nextHourIst();
+  return `<div class="form-grid">
+    <div>${fieldRow('Title', `<input id="ms-title" value="${esc(titleDefault || 'Discovery call')}">`)}</div>
+    ${leadOptionsHtml
+      ? `<div>${fieldRow('Lead', `<select id="ms-lead">${leadOptionsHtml}</select>`)}</div>`
+      : `<div>${fieldRow('Lead', `<input value="${esc(leadLabel || '')}" disabled>`)}</div>`}
+    <div>${fieldRow('Date', `<input id="ms-date" type="date" value="${d.date}">`)}</div>
+    <div>${fieldRow('Time (IST)', `<input id="ms-time" type="time" value="${d.time}">`)}</div>
+    <div>${fieldRow('Duration', `<select id="ms-duration"><option value="15">15 min</option><option value="30" selected>30 min</option><option value="45">45 min</option><option value="60">60 min</option></select>`)}</div>
+    <div class="full">${fieldRow('Attendees (emails, comma-separated)', '<input id="ms-att" placeholder="client@company.com">')}</div>
+  </div>
+  <button id="ms-save" class="btn-primary" style="width:auto;">Schedule meet</button>
+  <div id="ms-result"></div>`;
+}
+
+async function bindMeetForm(box, { leadId, onScheduled }) {
+  box.querySelector('#ms-save').addEventListener('click', async () => {
+    const title = box.querySelector('#ms-title').value.trim();
+    const date = box.querySelector('#ms-date').value;
+    const time = box.querySelector('#ms-time').value;
+    const dur = Number(box.querySelector('#ms-duration').value) || 30;
+    const selLead = box.querySelector('#ms-lead');
+    const finalLeadId = selLead ? (selLead.value ? Number(selLead.value) : null) : (leadId || null);
+    // Closers / pre-qualifiers must pick a lead — the server rejects
+    // a lead-less meet from them anyway (it would be invisible to
+    // them under the calendar scoping rule).
+    const role = viewer() && viewer().role;
+    if ((role === 'Closer' || role === 'Pre-qualifier') && !finalLeadId) { toast('Choose a lead for the meet.'); return; }
+    if (!title || !date || !time) { toast('Title, date and time are required.'); return; }
+    const start = istRfc3339(date, time);
+    const end = addMinutesRfc3339(start, dur);
+    try {
+      const res = await api('/api/calendar/google/events', 'POST', {
+        summary: title, description: '',
+        start, end,
+        attendees: box.querySelector('#ms-att').value.split(',').map((s) => s.trim()).filter(Boolean),
+        leadId: finalLeadId,
+      });
+      const link = res.event && res.event.hangoutLink
+        ? ` <a href="${esc(res.event.hangoutLink)}" target="_blank" rel="noopener">Join Meet</a>` : '';
+      box.querySelector('#ms-result').innerHTML = `<p><strong>Meet scheduled.</strong>${link}</p>`;
+      toast('Meet scheduled.');
+      if (onScheduled) onScheduled(res);
+    } catch (e) { toast(e.message); }
+  });
+}
+
+// Google event list (Calendar view). The server already scoped the
+// events to the viewer — the frontend just renders them, with the
+// Meet join link when Google returned one.
+function googleEventListHtml(events) {
+  if (!events || !events.length) return '<p class="muted">No Google events this month.</p>';
+  return events.map((e) => `<div class="list-item"><strong>${esc(e.summary)}</strong> · ${fmtDate(e.start)}${e.end ? ' – ' + fmtDate(e.end) : ''}${e.hangoutLink ? ` · <a href="${esc(e.hangoutLink)}" target="_blank" rel="noopener">Join Meet</a>` : ''}${e.htmlLink ? ` · <a href="${esc(e.htmlLink)}" target="_blank" rel="noopener">Open in Google Calendar</a>` : ''}</div>`).join('');
+}
+
 async function renderCalendar(view) {
   const data = await api(`/api/calendar?month=${calendarMonth}`, 'GET');
-  const isPrivileged = isManagerOrAbove();
+  const role = viewer() && viewer().role;
+  const isScoped = role === 'Closer' || role === 'Pre-qualifier';
+  // The Google Calendar block is for everyone now: each person sees
+  // their own connected calendar (or the team's), scoped server-side
+  // to their assignment. Status first: it tells the UI whose calendar
+  // is in play and whether to offer the connect button instead of a
+  // dead end.
   let gcalHtml = '';
-  if (isPrivileged) {
-    try {
-      // Status first: when not connected there is no point calling the
-      // events endpoint, and the status tells the UI to offer the
-      // connect button instead of a dead end.
-      const st = await api('/api/auth/google/status', 'GET');
-      if (!st.configured) {
-        gcalHtml = `<div class="card"><h2>Google Calendar — not connected</h2><p class="muted">Connect the team's Google Calendar to see its events here and add events from the ERP.</p><button id="cal-connect" class="btn-primary" style="width:auto;">Connect Google Calendar</button></div>`;
-      } else {
-        const g = await api(`/api/calendar/google?month=${calendarMonth}`, 'GET');
-        gcalHtml = `<div class="card"><h2>Google Calendar (${g.events.length} event${g.events.length === 1 ? '' : 's'})</h2>
-          ${g.events.map((e) => `<div class="list-item"><strong>${esc(e.summary)}</strong> · ${fmtDate(e.start)}${e.end ? ' – ' + fmtDate(e.end) : ''}${e.htmlLink ? ` · <a href="${esc(e.htmlLink)}" target="_blank" rel="noopener">Open in Google Calendar</a>` : ''}</div>`).join('') || '<p class="muted">No Google events this month.</p>'}</div>`;
-      }
-    } catch (e) {
-      gcalHtml = `<div class="card"><h2>Google Calendar</h2><p class="error">${esc(e.message)}</p></div>`;
+  try {
+    const st = await api('/api/auth/google/status', 'GET');
+    if (st.personal && st.personal.connected) {
+      const g = await api(`/api/calendar/google?month=${calendarMonth}`, 'GET');
+      gcalHtml = `<div class="card"><h2>Google Calendar — connected as ${esc(st.personal.googleEmail || 'your account')}</h2>
+        <p class="muted">Events from your calendar${isScoped ? ' · showing only your leads’ events' : ''} (${g.events.length} event${g.events.length === 1 ? '' : 's'}).</p>
+        ${googleEventListHtml(g.events)}</div>`;
+    } else if (st.shared && st.shared.configured) {
+      const g = await api(`/api/calendar/google?month=${calendarMonth}`, 'GET');
+      gcalHtml = `<div class="card"><h2>Google Calendar (${g.events.length} event${g.events.length === 1 ? '' : 's'})</h2>
+        <p class="muted">Events from the team's calendar${isScoped ? ' · showing only your leads’ events' : ''}. Connect your own calendar to schedule meets from it instead.</p>
+        ${googleEventListHtml(g.events)}
+        <button id="cal-connect" class="btn-primary" style="width:auto;">Connect my calendar</button></div>`;
+    } else {
+      gcalHtml = `<div class="card"><h2>Google Calendar — not connected</h2><p class="muted">Connect a Google Calendar to see its events here and schedule meets from the ERP.</p><button id="cal-connect" class="btn-primary" style="width:auto;">Connect Google Calendar</button></div>`;
     }
+  } catch (e) {
+    gcalHtml = `<div class="card"><h2>Google Calendar</h2><p class="error">${esc(e.message)}</p></div>`;
   }
   const days = Object.keys(data.days).sort();
   const [y, m] = calendarMonth.split('-').map(Number);
@@ -1002,7 +1110,7 @@ async function renderCalendar(view) {
       <button class="view-tab" id="cal-prev">← Previous month</button>
       <button class="view-tab" id="cal-today">This month</button>
       <button class="view-tab" id="cal-next">Next month →</button>
-      ${isPrivileged ? '<button class="view-tab" id="cal-gcreate">+ Add Google event</button>' : ''}
+      ${'<button class="view-tab" id="cal-gcreate">+ Schedule meet</button>'}
     </div>
     <div id="cal-gcreate-form"></div>
     ${gcalHtml}
@@ -1025,40 +1133,18 @@ async function renderCalendar(view) {
   view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
 }
 
-// Create a Google Calendar event (Admin/Manager). The Worker mirrors it
-// as an ERP activity on the chosen lead, so the two sides stay in step.
+// Schedule a meet from the Calendar view. The lead picker lists only
+// the leads in the viewer's scope (loadLeads applies the same
+// isolation as everywhere else); the meet is created with a Google
+// Meet link and mirrored as an activity on the lead.
 async function openGoogleEventForm(view) {
   const leads = await loadLeads(true);
   const box = view.querySelector('#cal-gcreate-form');
-  box.innerHTML = `<div class="card"><h2>Add Google event</h2>
-    <p class="muted">Creates the event on the team's Google Calendar and mirrors it as an ERP activity on the lead.</p>
-    <div class="form-grid">
-      <div>${fieldRow('Title', '<input id="ge-title" placeholder="Discovery call with Kate">')}</div>
-      <div>${fieldRow('Lead', `<select id="ge-lead"><option value="">—</option>${leads.map((l) => `<option value="${l.id}">${esc(l.fullName || l.whatsappNumber)}</option>`).join('')}</select>`)}</div>
-      <div>${fieldRow('Start', '<input id="ge-start" type="datetime-local">')}</div>
-      <div>${fieldRow('End', '<input id="ge-end" type="datetime-local">')}</div>
-      <div class="full">${fieldRow('Description', '<input id="ge-desc">')}</div>
-      <div class="full">${fieldRow('Attendees (emails, comma-separated)', '<input id="ge-att" placeholder="client@company.com">')}</div>
-    </div>
-    <button id="ge-save" class="btn-primary" style="width:auto;">Create Google event</button></div>`;
-  box.querySelector('#ge-save').addEventListener('click', async () => {
-    const title = box.querySelector('#ge-title').value.trim();
-    const start = box.querySelector('#ge-start').value;
-    const end = box.querySelector('#ge-end').value;
-    if (!title || !start || !end) { toast('Title, start and end are required.'); return; }
-    try {
-      const toISO = (v) => new Date(v).toISOString();
-      await api('/api/calendar/google/events', 'POST', {
-        summary: title,
-        description: box.querySelector('#ge-desc').value,
-        start: toISO(start), end: toISO(end),
-        attendees: box.querySelector('#ge-att').value.split(',').map((s) => s.trim()).filter(Boolean),
-        leadId: box.querySelector('#ge-lead').value || null,
-      });
-      toast('Google event created.');
-      renderCalendar(view);
-    } catch (e) { toast(e.message); }
-  });
+  const leadOptions = `<option value="">—</option>${leads.map((l) => `<option value="${l.id}">${esc(l.fullName || l.whatsappNumber)}</option>`).join('')}`;
+  box.innerHTML = `<div class="card"><h2>Schedule a meet</h2>
+    <p class="muted">Creates the event on your connected calendar (or the team's calendar) with a Google Meet link, and mirrors it as an activity on the lead.</p>
+    ${meetFormHtml({ leadOptionsHtml: leadOptions, titleDefault: 'Discovery call' })}</div>`;
+  bindMeetForm(box, { onScheduled: () => renderCalendar(view) });
 }
 
 // --- Reports ---------------------------------------------------------
@@ -1188,6 +1274,7 @@ const GCAL_ERROR_MESSAGES = {
   access_denied: 'The Google sign-in was cancelled.',
   consent_failed: 'Google refused the sign-in request. Try connecting again.',
   oauth_not_configured: 'The Google OAuth client is not configured on the server.',
+  not_on_team: 'This email is no longer on the team roster. Ask the admin to add you in Team.',
 };
 function handleGcalReturn() {
   const params = new URLSearchParams(location.search);
