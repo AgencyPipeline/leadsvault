@@ -1066,6 +1066,69 @@ async function bindMeetForm(box, { leadId, onScheduled }) {
 // Google event list (Calendar view). The server already scoped the
 // events to the viewer — the frontend just renders them, with the
 // Meet join link when Google returned one.
+// --- Month-grid calendar -------------------------------------------
+// The Calendar view is a real month grid (like Google Calendar), not
+// a list: 7 columns (Sun–Sat), one cell per day, with Google events
+// and ERP follow-ups/activities shown as chips on their day. Clicking
+// a Google chip opens its detail (Meet / Open in Google Calendar);
+// clicking a follow-up chip opens the lead.
+function istDateKey(iso) {
+  if (!iso) return '';
+  if (!iso.includes('T')) return iso.slice(0, 10); // all-day date
+  try {
+    return new Date(iso).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  } catch { return iso.slice(0, 10); }
+}
+function istTime(iso) {
+  if (!iso || !iso.includes('T')) return '';
+  try {
+    return new Date(iso).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: 'numeric', minute: '2-digit', hour12: true }).toLowerCase();
+  } catch { return iso.slice(11, 16); }
+}
+function monthGridHtml({ year, month, googleEvents, days }) {
+  // Collect chips per YYYY-MM-DD.
+  const byDay = new Map();
+  const add = (dateKey, chip) => {
+    if (!byDay.has(dateKey)) byDay.set(dateKey, []);
+    byDay.get(dateKey).push(chip);
+  };
+  (googleEvents || []).forEach((e) => {
+    const key = istDateKey(e.start);
+    if (!key.startsWith(`${year}-${String(month).padStart(2, '0')}`)) return;
+    const time = istTime(e.start);
+    const label = `${time ? time + ' ' : ''}${e.summary || '(No title)'}`;
+    const href = e.hangoutLink || e.htmlLink || '';
+    const linkLabel = e.hangoutLink ? 'Join Meet' : (e.htmlLink ? 'Open in Google Calendar' : '');
+    add(key, { kind: 'google', label, href, linkLabel, title: e.summary || '' });
+  });
+  Object.keys(days || {}).forEach((d) => {
+    (days[d] || []).forEach((ev) => {
+      if (ev.lead) add(d, { kind: 'followup', label: `Follow-up — ${ev.lead.fullName || ev.lead.whatsappNumber}`, leadId: ev.lead.id, title: ev.lead.aiStatus || '' });
+      else add(d, { kind: 'activity', label: `${ev.type} — ${ev.activity.title}`, title: ev.activity.due_date ? ev.activity.due_date.slice(0, 10) : '' });
+    });
+  });
+  const firstWeekday = new Date(Date.UTC(year, month - 1, 1)).getUTCDay(); // 0 = Sun
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const todayKey = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const cells = [];
+  for (let i = 0; i < firstWeekday; i++) cells.push('<div class="cal-cell cal-blank"></div>');
+  for (let d = 1; d <= daysInMonth; d++) {
+    const key = `${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const chips = byDay.get(key) || [];
+    const isToday = key === todayKey;
+    const extra = chips.length - 3;
+    cells.push(`<div class="cal-cell${isToday ? ' cal-today-cell' : ''}"><div class="cal-daynum">${d}</div>${chips.map((c, idx) => {
+      const hidden = idx >= 3 ? ' cal-chip-hidden' : '';
+      if (c.kind === 'followup') return `<button class="cal-chip cal-chip-followup${hidden}" data-lead="${c.leadId}" title="${esc(c.title || c.label)}">${esc(c.label)}</button>`;
+      if (c.kind === 'activity') return `<span class="cal-chip cal-chip-activity${hidden}" title="${esc(c.title || c.label)}">${esc(c.label)}</span>`;
+      return c.href ? `<a class="cal-chip cal-chip-google${hidden}" href="${esc(c.href)}" target="_blank" rel="noopener" title="${esc(c.linkLabel)} — ${esc(c.title)}">${esc(c.label)}</a>` : `<span class="cal-chip cal-chip-google${hidden}" title="${esc(c.title)}">${esc(c.label)}</span>`;
+    }).join('')}${extra > 0 ? `<button class="cal-more" data-day="${key}">+${extra} more</button>` : ''}</div>`);
+  }
+  while (cells.length % 7 !== 0) cells.push('<div class="cal-cell cal-blank"></div>');
+  const weekdayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  return `<div class="cal-grid"><div class="cal-weekdays">${weekdayNames.map((w) => `<div class="cal-weekday">${w}</div>`).join('')}</div><div class="cal-days">${cells.join('')}</div></div>`;
+}
+
 function googleEventListHtml(events) {
   if (!events || !events.length) return '<p class="muted">No Google events this month.</p>';
   return events.map((e) => `<div class="list-item"><strong>${esc(e.summary)}</strong> · ${fmtDate(e.start)}${e.end ? ' – ' + fmtDate(e.end) : ''}${e.hangoutLink ? ` · <a href="${esc(e.hangoutLink)}" target="_blank" rel="noopener">Join Meet</a>` : ''}${e.htmlLink ? ` · <a href="${esc(e.htmlLink)}" target="_blank" rel="noopener">Open in Google Calendar</a>` : ''}</div>`).join('');
@@ -1081,18 +1144,19 @@ async function renderCalendar(view) {
   // is in play and whether to offer the connect button instead of a
   // dead end.
   let gcalHtml = '';
+  let googleEvents = [];
   try {
     const st = await api('/api/auth/google/status', 'GET');
     if (st.personal && st.personal.connected) {
       const g = await api(`/api/calendar/google?month=${calendarMonth}`, 'GET');
+      googleEvents = g.events || [];
       gcalHtml = `<div class="card"><h2>Google Calendar — connected as ${esc(st.personal.googleEmail || 'your account')}</h2>
-        <p class="muted">Events from your calendar${isScoped ? ' · showing only your leads’ events' : ''} (${g.events.length} event${g.events.length === 1 ? '' : 's'}).</p>
-        ${googleEventListHtml(g.events)}</div>`;
+        <p class="muted">Events from your calendar${isScoped ? ' · showing only your leads’ events' : ''} (${googleEvents.length} event${googleEvents.length === 1 ? '' : 's'}).</p></div>`;
     } else if (st.shared && st.shared.configured) {
       const g = await api(`/api/calendar/google?month=${calendarMonth}`, 'GET');
-      gcalHtml = `<div class="card"><h2>Google Calendar (${g.events.length} event${g.events.length === 1 ? '' : 's'})</h2>
+      googleEvents = g.events || [];
+      gcalHtml = `<div class="card"><h2>Google Calendar (${googleEvents.length} event${googleEvents.length === 1 ? '' : 's'})</h2>
         <p class="muted">Events from the team's calendar${isScoped ? ' · showing only your leads’ events' : ''}. Connect your own calendar to schedule meets from it instead.</p>
-        ${googleEventListHtml(g.events)}
         <button id="cal-connect" class="btn-primary" style="width:auto;">Connect my calendar</button></div>`;
     } else {
       gcalHtml = `<div class="card"><h2>Google Calendar — not connected</h2><p class="muted">Connect a Google Calendar to see its events here and schedule meets from the ERP.</p><button id="cal-connect" class="btn-primary" style="width:auto;">Connect Google Calendar</button></div>`;
@@ -1105,6 +1169,7 @@ async function renderCalendar(view) {
   const prev = new Date(Date.UTC(y, m - 2, 1)).toISOString().slice(0, 7);
   const next = new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 7);
   const monthLabel = new Date(Date.UTC(y, m - 1, 1)).toLocaleString('en-IN', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+  const hasAnything = googleEvents.length > 0 || days.length > 0;
   view.innerHTML = `<h1>Calendar — ${esc(monthLabel)}</h1><p class="sub">Follow-ups and activities by due date.</p>
     <div class="view-tabs">
       <button class="view-tab" id="cal-prev">← Previous month</button>
@@ -1114,16 +1179,21 @@ async function renderCalendar(view) {
     </div>
     <div id="cal-gcreate-form"></div>
     ${gcalHtml}
-    ${days.length === 0 ? '<div class="card"><p class="muted">Nothing scheduled this month.</p></div>' : ''}
-    ${days.map((d) => `<div class="card"><h2>${esc(d)}</h2>${data.days[d].map((ev) => {
-      if (ev.lead) return `<div class="list-item row-link" data-lead="${ev.lead.id}">Follow-up — <strong>${esc(ev.lead.fullName || ev.lead.whatsappNumber)}</strong> · ${esc(ev.lead.aiStatus || '')}</div>`;
-      return `<div class="list-item">${esc(ev.type)} — <strong>${esc(ev.activity.title)}</strong>${ev.activity.due_date ? ' · ' + esc(ev.activity.due_date.slice(0, 10)) : ''}</div>`;
-    }).join('')}</div>`).join('')}`;
+    <div class="card"><h2>${esc(monthLabel)}</h2>
+      ${hasAnything ? monthGridHtml({ year: y, month: m, googleEvents, days: data.days }) : '<p class="muted">Nothing scheduled this month.</p>'}
+    </div>`;
   view.querySelector('#cal-prev').addEventListener('click', () => { calendarMonth = prev; renderCalendar(view); });
   view.querySelector('#cal-next').addEventListener('click', () => { calendarMonth = next; renderCalendar(view); });
   view.querySelector('#cal-today').addEventListener('click', () => { calendarMonth = new Date().toISOString().slice(0, 7); renderCalendar(view); });
   const gcBtn = view.querySelector('#cal-gcreate');
   if (gcBtn) gcBtn.addEventListener('click', () => openGoogleEventForm(view));
+  // "+N more" on a crowded day expands that day's cell to show every chip.
+  view.querySelectorAll('.cal-more').forEach((btn) => btn.addEventListener('click', () => {
+    const cell = btn.closest('.cal-cell');
+    if (!cell) return;
+    cell.classList.add('cal-expanded');
+    btn.remove();
+  }));
   // Connect button (only rendered when the calendar is not connected).
   // Fetch the Google consent URL with the Bearer <redacted> (api() sends it),
   // then navigate to it. A plain navigation to the connect endpoint
