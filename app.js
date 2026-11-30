@@ -1133,7 +1133,7 @@ async function renderCalendar(view) {
   const connBtn = view.querySelector('#cal-connect');
   if (connBtn) connBtn.addEventListener('click', async () => {
     try {
-      const data = await api('/auth/google/connect?json=1');
+      const data = await api('/api/auth/google/connect?json=1');
       if (data.authUrl) location.href = data.authUrl;
       else toast('Could not start the Google sign-in. Try again.');
     } catch (e) { toast(e.message || 'Could not start the Google sign-in. Try again.'); }
