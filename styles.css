@@ -150,11 +150,14 @@ tr:hover td { background: #fafafa; }
 .modal-actions .btn-primary { width: auto; margin-top: 0; }
 
 /* Toast */
-.toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--ink); color: #fff; padding: 10px 18px; border-radius: 999px; font-size: 14px; z-index: 100; box-shadow: 0 4px 16px rgba(0,0,0,.25); }
+.toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--ink); color: #fff; padding: 10px 18px; border-radius: 999px; font-size: 14px; z-index: 100; box-shadow: 0 4px 16px rgba(0,0,0,.25); max-width: 90vw; text-align: center; }
 .muted { color: var(--muted); font-size: 13px; }
 .brief { background: var(--accent-soft); border-radius: 8px; padding: 12px; font-size: 14px; margin: 10px 0; }
 .brief .flag { font-weight: 700; color: var(--accent-dark); }
 .list-item { padding: 10px 0; border-bottom: 1px solid var(--line); }
 .list-item:last-child { border-bottom: none; }
 .check { display: flex; gap: 8px; align-items: flex-start; padding: 8px 0; border-bottom: 1px solid var(--line); }
-.check.done { opacity: .55; text-decoration: line-through; }
+/* Only the text gets struck through when done — the Delete button was
+   struck through too, which read as broken. */
+.check.done { opacity: .55; }
+.check.done > div { text-decoration: line-through; }

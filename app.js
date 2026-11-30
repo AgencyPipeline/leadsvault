@@ -19,7 +19,12 @@ const DEPARTMENTS = ['Closing', 'Pre-qualification', 'Operations', 'Management']
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const token = () => localStorage.getItem('lv_token') || '';
-const viewer = () => JSON.parse(localStorage.getItem('lv_viewer') || 'null');
+// A corrupt lv_viewer value must never break the whole app (JSON.parse
+// throws) — treat it as "not logged in" and drop the bad value.
+const viewer = () => {
+  try { return JSON.parse(localStorage.getItem('lv_viewer') || 'null'); }
+  catch { localStorage.removeItem('lv_viewer'); return null; }
+};
 // Role helpers — hierarchy: Superadmin > Admin > Manager > Closer /
 // Pre-qualifier. Superadmin has every option Admin has, plus it is the
 // ONLY role that manages roles (see renderTeam). These only hide UI;
@@ -111,9 +116,14 @@ $('#btn-verify-code').addEventListener('click', async () => {
 });
 
 $('#btn-back-email').addEventListener('click', () => {
+  $('#login-error').hidden = true;
   $('#login-step-code').hidden = true;
   $('#login-step-email').hidden = false;
 });
+
+// Enter submits the login steps, like any login form.
+$('#login-email').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('#btn-request-code').click(); } });
+$('#login-code').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('#btn-verify-code').click(); } });
 
 $('#btn-logout').addEventListener('click', async () => {
   try { await api('/api/auth/logout', 'POST', {}); } catch {}
@@ -141,6 +151,10 @@ $('#sidebar-backdrop').addEventListener('click', () => document.body.classList.r
 $('#global-search').addEventListener('input', (e) => {
   leadsFilters.search = e.target.value;
   if (currentRoute() === 'leads') renderLeads();
+  // The search box sits in the topbar on every screen, so typing in it
+  // must actually search — jump to Leads on the first keystroke
+  // instead of silently doing nothing until the user navigates there.
+  else if (e.target.value.trim()) location.hash = '#/leads';
 });
 
 $('#btn-sync').addEventListener('click', async () => {
@@ -157,9 +171,23 @@ document.querySelectorAll('[data-close]').forEach((btn) => {
   btn.addEventListener('click', () => { document.getElementById(btn.dataset.close).hidden = true; });
 });
 
+// Modals also close on backdrop click and on Escape — previously the
+// only way out was the × button, and a stuck modal was a real bug here.
+document.querySelectorAll('.modal').forEach((m) => {
+  m.addEventListener('click', (e) => { if (e.target === m) m.hidden = true; });
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') document.querySelectorAll('.modal').forEach((m) => { m.hidden = true; });
+});
+
 async function route() {
   if (!viewer()) { showLogin(); return; }
   const r = currentRoute();
+  // Role-gated screens: bounce to the dashboard instead of rendering a
+  // bare API error (the server enforces the same gates — this is only
+  // the friendly face of the rejection).
+  if ((r === 'team' || r === 'settings') && !isAdminOrSuperadmin()) { location.hash = '#/dashboard'; return; }
+  if (r === 'activity' && !isManagerOrAbove()) { location.hash = '#/dashboard'; return; }
   document.querySelectorAll('#nav .nav-item').forEach((b) => b.classList.toggle('active', b.dataset.route === r));
   const view = $('#view');
   view.innerHTML = '<p class="muted">Loading…</p>';
@@ -184,13 +212,18 @@ async function route() {
 
 // --- Shared bits -----------------------------------------------------
 function pillFor(tier) {
-  const cls = tier.startsWith('Hot') ? 'hot' : tier === 'Warm' ? 'warm' : tier.startsWith('Cold') ? 'cold' : 'low';
-  return `<span class="pill ${cls}">${esc(tier)}</span>`;
+  // A lead with no tier (null/undefined) used to throw here and break
+  // the whole view — default to the lowest tier instead.
+  const t = tier || 'Low - Review';
+  const cls = t.startsWith('Hot') ? 'hot' : t === 'Warm' ? 'warm' : t.startsWith('Cold') ? 'cold' : 'low';
+  return `<span class="pill ${cls}">${esc(t)}</span>`;
 }
 function fmtDate(iso) {
   if (!iso) return '—';
   const d = new Date(iso);
-  return isNaN(d) ? esc(iso) : d.toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+  // The year was missing, so a date from another year read the same as
+  // this year's — include it.
+  return isNaN(d) ? esc(iso) : d.toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 function daysSince(iso) {
   if (!iso) return 999;
@@ -218,7 +251,12 @@ function stageConversion(n, m) {
   return `${Math.round((n / m) * 100)}% (${n}/${m})`;
 }
 function selectOptions(list, current) {
-  return list.map((v) => `<option value="${esc(v)}" ${v === current ? 'selected' : ''}>${esc(v)}</option>`).join('');
+  // If the stored value is not in the dropdown (e.g. a sheet value
+  // spelled differently), keep it as an option instead of silently
+  // resetting the field to the first option on the next save.
+  const opts = list.slice();
+  if (current && !opts.includes(current)) opts.unshift(current);
+  return opts.map((v) => `<option value="${esc(v)}" ${v === current ? 'selected' : ''}>${esc(v)}</option>`).join('');
 }
 
 // --- Dashboard -------------------------------------------------------
@@ -269,7 +307,7 @@ async function renderDashboard(view) {
     }).join('')}</div>
     <div class="card"><h2>Hot leads — talk first</h2>${d.hotLeads.map((l) => leadRow(l)).join('') || '<p class="muted">No hot leads right now.</p>'}</div>
     <div class="grid-2">
-      <div class="card"><h2>Needs human reply</h2>${(d.silentLeads || []).slice(0, 5).map((l) => leadRow(l)).join('') || '<p class="muted">Nothing waiting.</p>'}</div>
+      <div class="card"><h2>Needs human reply</h2>${(d.needsHumanLeads || []).slice(0, 5).map((l) => leadRow(l)).join('') || '<p class="muted">Nothing waiting.</p>'}</div>
       <div class="card"><h2>Stale leads (3d+)</h2>${d.staleLeads.map((l) => leadRow(l)).join('') || '<p class="muted">Nothing stale.</p>'}</div>
     </div>`;
   // KPI cards open the exactly-filtered Leads view.
@@ -306,13 +344,18 @@ function leadRow(l) {
 }
 
 // --- Leads -----------------------------------------------------------
-async function loadLeads() {
+// ignoreFilters: the Activities / Google-event forms need the FULL
+// lead list for their dropdowns, not the subset left by whatever
+// filters the Leads view currently has set.
+async function loadLeads(ignoreFilters = false) {
   const params = new URLSearchParams();
-  if (leadsFilters.search) params.set('search', leadsFilters.search);
-  if (leadsFilters.status) params.set('status', leadsFilters.status);
-  if (leadsFilters.aiStatus) params.set('aiStatus', leadsFilters.aiStatus);
-  if (leadsFilters.source) params.set('source', leadsFilters.source);
-  if (leadsFilters.need) params.set('need', leadsFilters.need);
+  if (!ignoreFilters) {
+    if (leadsFilters.search) params.set('search', leadsFilters.search);
+    if (leadsFilters.status) params.set('status', leadsFilters.status);
+    if (leadsFilters.aiStatus) params.set('aiStatus', leadsFilters.aiStatus);
+    if (leadsFilters.source) params.set('source', leadsFilters.source);
+    if (leadsFilters.need) params.set('need', leadsFilters.need);
+  }
   const data = await api('/api/leads?' + params.toString(), 'GET');
   leadsCache = data.leads;
   return data.leads;
@@ -330,7 +373,12 @@ function filteredLeads() {
   else if (leadsView === 'no-response') list = list.filter((l) => !l.lastAiMessage);
   else if (leadsView === 'briefs-pending') list = list.filter((l) => !l.brief);
   else if (leadsView === 'won') list = list.filter((l) => l.dealStage === 'Won');
-  else if (leadsView === 'prequal') list = list.filter((l) => l.leadStatus === 'New');
+  // The pre-qualification queue is the UNASSIGNED leads that still
+  // need a decision — assigned New leads already have an owner, so
+  // they are not queue work. (The server already scopes a
+  // pre-qualifier to unassigned leads; this makes the tab mean the
+  // same thing for Admin/Manager too.)
+  else if (leadsView === 'prequal') list = list.filter((l) => !l.owner && l.leadStatus === 'New');
   return list;
 }
 
@@ -345,7 +393,7 @@ async function renderLeads(view) {
   view = view || $('#view');
   await loadLeads();
   const list = filteredLeads();
-  const tabs = [['all', 'All'], ['hot', 'Hot'], ['warm', 'Warm'], ['needs-human', 'Needs human reply'], ['unassigned', 'Unassigned'], ['due', 'Follow-ups due'], ['stale', 'Stale'], ['prequal', 'Pre-qualify']];
+  const tabs = [['all', 'All'], ['hot', 'Hot'], ['warm', 'Warm'], ['needs-human', 'Needs human reply'], ['unassigned', 'Unassigned'], ['due', 'Follow-ups due'], ['stale', 'Stale'], ['no-response', 'No response'], ['briefs-pending', 'Briefs pending'], ['won', 'Won'], ['prequal', 'Pre-qualify']];
   view.innerHTML = `
     <h1>Leads</h1>
     <p class="sub">${list.length} leads shown · ${leadsCache.length} total</p>
@@ -404,7 +452,16 @@ async function openLead(id) {
   const team = isManagerOrAbove()
     ? await api('/api/team', 'GET').catch(() => ({ members: [] }))
     : { members: [] };
-  const ownerOptions = ['<option value="">Unassigned</option>'].concat(team.members.map((m) => `<option value="${esc(m.name)}" ${m.name === l.owner ? 'selected' : ''}>${esc(m.name)}</option>`)).join('');
+  // If the lead's owner is not on the roster any more (renamed or
+  // removed member, or an owner set in the sheet), keep them as an
+  // option — otherwise the select defaults to "Unassigned" and the
+  // next save silently unassigns the lead.
+  const ownerOptions = ['<option value="">Unassigned</option>'].concat(
+    (l.owner && !team.members.some((m) => m.name === l.owner))
+      ? [`<option value="${esc(l.owner)}" selected>${esc(l.owner)} (not on roster)</option>`]
+      : [],
+    team.members.map((m) => `<option value="${esc(m.name)}" ${m.name === l.owner ? 'selected' : ''}>${esc(m.name)}</option>`),
+  ).join('');
   // A pre-qualifier sees a slim form: only Qualified / Not qualified +
   // Reason. Every other field is Admin/Manager/Closer territory, and
   // the server rejects anything else from this role anyway.
@@ -619,22 +676,27 @@ async function renderContacts(view) {
 }
 
 // --- Activities ------------------------------------------------------
+// A pre-qualifier can SEE activities on the unassigned queue but can
+// never change them (the server 403s every write) — so the Add form,
+// the Delete buttons and the done checkboxes are hidden/disabled for
+// them instead of looking clickable and then failing.
 async function renderActivities(view) {
-  const [acts, leads] = await Promise.all([api('/api/activities', 'GET'), loadLeads()]);
+  const [acts, leads] = await Promise.all([api('/api/activities', 'GET'), loadLeads(true)]);
   const byId = Object.fromEntries(leads.map((l) => [l.id, l]));
+  const isPrequal = viewer() && viewer().role === 'Pre-qualifier';
   const open = acts.activities.filter((a) => !a.done);
   const done = acts.activities.filter((a) => a.done);
   const item = (a) => {
     const lead = byId[a.lead_id];
     return `<div class="check ${a.done ? 'done' : ''}">
-      <input type="checkbox" data-act="${a.id}" ${a.done ? 'checked' : ''} style="width:auto;margin-top:3px;">
+      <input type="checkbox" data-act="${a.id}" ${a.done ? 'checked' : ''} ${isPrequal ? 'disabled' : ''} style="width:auto;margin-top:3px;">
       <div><strong>${esc(a.title)}</strong> <span class="pill">${esc(a.type)}</span>
       <div class="muted">${lead ? esc(lead.fullName || lead.whatsappNumber) + ' · ' : ''}${a.due_date ? 'Due ' + esc(a.due_date.slice(0, 10)) : 'No due date'}${a.notes ? ' · ' + esc(a.notes) : ''}</div></div>
-      <button class="btn-link" data-del-act="${a.id}" style="margin-left:auto;">Delete</button>
+      ${isPrequal ? '' : `<button class="btn-link" data-del-act="${a.id}" style="margin-left:auto;">Delete</button>`}
     </div>`;
   };
   view.innerHTML = `<h1>Activities</h1><p class="sub">Tasks, calls and follow-ups.</p>
-    <div class="card"><h2>Add activity</h2>
+    ${isPrequal ? '' : `<div class="card"><h2>Add activity</h2>
       <div class="form-grid">
         <div>${fieldRow('Title', '<input id="act-title" placeholder="Call Kate about the discovery call">')}</div>
         <div>${fieldRow('Type', `<select id="act-type"><option value="task">Task</option><option value="call">Call</option><option value="follow-up">Follow-up</option></select>`)}</div>
@@ -643,9 +705,10 @@ async function renderActivities(view) {
         <div class="full">${fieldRow('Notes', '<input id="act-notes">')}</div>
       </div>
       <button id="act-add" class="btn-primary" style="width:auto;">Add activity</button>
-    </div>
+    </div>`}
     <div class="card"><h2>Open (${open.length})</h2>${open.map(item).join('') || '<p class="muted">Nothing open.</p>'}</div>
     <div class="card"><h2>Done (${done.length})</h2>${done.map(item).join('') || '<p class="muted">Nothing done yet.</p>'}</div>`;
+  if (isPrequal) return;
   $('#act-add').addEventListener('click', async () => {
     const title = $('#act-title').value.trim();
     if (!title) { toast('Title is required.'); return; }
@@ -715,7 +778,7 @@ async function renderCalendar(view) {
 // Create a Google Calendar event (Admin/Manager). The Worker mirrors it
 // as an ERP activity on the chosen lead, so the two sides stay in step.
 async function openGoogleEventForm(view) {
-  const leads = await loadLeads();
+  const leads = await loadLeads(true);
   const box = view.querySelector('#cal-gcreate-form');
   box.innerHTML = `<div class="card"><h2>Add Google event</h2>
     <p class="muted">Creates the event on the team's Google Calendar and mirrors it as an ERP activity on the lead.</p>
