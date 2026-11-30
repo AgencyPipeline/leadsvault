@@ -990,7 +990,10 @@ async function renderActivities(view) {
 // Month navigation state (YYYY-MM). Google events are Admin/Manager
 // only; the endpoint answers configured:false until the Calendar OAuth
 // step is done, so the UI says so plainly instead of failing.
-let calendarMonth = new Date().toISOString().slice(0, 7);
+let calendarMonth = istMonthKey();
+// The Google events shown in the current month grid, stashed by
+// monthGridHtml so a chip click can open the event detail popup.
+let currentGoogleEvents = [];
 
 // --- Meeting scheduler (IST) ----------------------------------------
 // All meet times are Asia/Kolkata. The pickers show IST; the event is
@@ -1047,11 +1050,17 @@ async function bindMeetForm(box, { leadId, onScheduled }) {
     if (!title || !date || !time) { toast('Title, date and time are required.'); return; }
     const start = istRfc3339(date, time);
     const end = addMinutesRfc3339(start, dur);
+    // One malformed email used to kill the whole meet creation
+    // (Google rejects the insert with a 400). Drop invalid ones
+    // instead and say so — the meet still gets scheduled.
+    const rawAtt = box.querySelector('#ms-att').value.split(',').map((s) => s.trim()).filter(Boolean);
+    const attendees = rawAtt.filter((s) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s));
+    if (attendees.length < rawAtt.length) toast('Skipped an invalid email address.');
     try {
       const res = await api('/api/calendar/google/events', 'POST', {
         summary: title, description: '',
         start, end,
-        attendees: box.querySelector('#ms-att').value.split(',').map((s) => s.trim()).filter(Boolean),
+        attendees,
         leadId: finalLeadId,
       });
       const link = res.event && res.event.hangoutLink
@@ -1072,6 +1081,12 @@ async function bindMeetForm(box, { leadId, onScheduled }) {
 // and ERP follow-ups/activities shown as chips on their day. Clicking
 // a Google chip opens its detail (Meet / Open in Google Calendar);
 // clicking a follow-up chip opens the lead.
+// Month key in IST (YYYY-MM). toISOString() is UTC — between
+// 00:00 and 05:29 IST on the 1st it would land on the previous month.
+function istMonthKey() {
+  return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }).slice(0, 7);
+}
+
 function istDateKey(iso) {
   if (!iso) return '';
   if (!iso.includes('T')) return iso.slice(0, 10); // all-day date
@@ -1092,14 +1107,19 @@ function monthGridHtml({ year, month, googleEvents, days }) {
     if (!byDay.has(dateKey)) byDay.set(dateKey, []);
     byDay.get(dateKey).push(chip);
   };
+  // The month's Google events, stashed so a chip click can open the
+  // detail popup (title, time, description, attendees, Meet link).
+  // The Worker already returns description + attendees; the old chip
+  // threw them away and linked straight to Meet, so the calendar
+  // showed nothing but a Meet link.
+  currentGoogleEvents = [];
   (googleEvents || []).forEach((e) => {
     const key = istDateKey(e.start);
     if (!key.startsWith(`${year}-${String(month).padStart(2, '0')}`)) return;
     const time = istTime(e.start);
     const label = `${time ? time + ' ' : ''}${e.summary || '(No title)'}`;
-    const href = e.hangoutLink || e.htmlLink || '';
-    const linkLabel = e.hangoutLink ? 'Join Meet' : (e.htmlLink ? 'Open in Google Calendar' : '');
-    add(key, { kind: 'google', label, href, linkLabel, title: e.summary || '' });
+    currentGoogleEvents.push(e);
+    add(key, { kind: 'google', label, idx: currentGoogleEvents.length - 1, title: e.summary || '' });
   });
   Object.keys(days || {}).forEach((d) => {
     (days[d] || []).forEach((ev) => {
@@ -1121,12 +1141,36 @@ function monthGridHtml({ year, month, googleEvents, days }) {
       const hidden = idx >= 3 ? ' cal-chip-hidden' : '';
       if (c.kind === 'followup') return `<button class="cal-chip cal-chip-followup${hidden}" data-lead="${c.leadId}" title="${esc(c.title || c.label)}">${esc(c.label)}</button>`;
       if (c.kind === 'activity') return `<span class="cal-chip cal-chip-activity${hidden}" title="${esc(c.title || c.label)}">${esc(c.label)}</span>`;
-      return c.href ? `<a class="cal-chip cal-chip-google${hidden}" href="${esc(c.href)}" target="_blank" rel="noopener" title="${esc(c.linkLabel)} — ${esc(c.title)}">${esc(c.label)}</a>` : `<span class="cal-chip cal-chip-google${hidden}" title="${esc(c.title)}">${esc(c.label)}</span>`;
+      return `<button class="cal-chip cal-chip-google${hidden}" data-gevent="${c.idx}" title="${esc(c.title)}">${esc(c.label)}</button>`;
     }).join('')}${extra > 0 ? `<button class="cal-more" data-day="${key}">+${extra} more</button>` : ''}</div>`);
   }
   while (cells.length % 7 !== 0) cells.push('<div class="cal-cell cal-blank"></div>');
   const weekdayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   return `<div class="cal-grid"><div class="cal-weekdays">${weekdayNames.map((w) => `<div class="cal-weekday">${w}</div>`).join('')}</div><div class="cal-days">${cells.join('')}</div></div>`;
+}
+
+// Event detail popup body (pure — tested in test-calendar-grid.mjs).
+// Shows everything Google knows about the event: when, what it's
+// about, who's invited, and the Meet / Calendar links. Descriptions
+// are escaped as plain text — Google descriptions can carry HTML.
+function googleEventDetailHtml(ev) {
+  const when = `${fmtDate(ev.start)}${ev.end ? ' – ' + fmtDate(ev.end) : ''}`;
+  const desc = (ev.description || '').trim();
+  const attendees = (ev.attendees || []).filter(Boolean);
+  return `<p class="muted">${esc(when)}</p>
+    ${desc ? `<p>${esc(desc)}</p>` : '<p class="muted">No description.</p>'}
+    ${attendees.length ? `<p><strong>Attendees</strong><br>${attendees.map((a) => esc(a)).join('<br>')}</p>` : ''}
+    <div class="modal-actions">
+      ${ev.hangoutLink ? `<a class="btn-primary" href="${esc(ev.hangoutLink)}" target="_blank" rel="noopener">Join Meet</a>` : ''}
+      ${ev.htmlLink ? `<a class="btn-secondary" href="${esc(ev.htmlLink)}" target="_blank" rel="noopener">Open in Google Calendar</a>` : ''}
+    </div>`;
+}
+
+function openGoogleEvent(ev) {
+  if (!ev) return;
+  document.getElementById('event-modal-title').textContent = ev.summary || '(No title)';
+  document.getElementById('event-modal-body').innerHTML = googleEventDetailHtml(ev);
+  document.getElementById('event-modal').hidden = false;
 }
 
 function googleEventListHtml(events) {
@@ -1184,7 +1228,7 @@ async function renderCalendar(view) {
     </div>`;
   view.querySelector('#cal-prev').addEventListener('click', () => { calendarMonth = prev; renderCalendar(view); });
   view.querySelector('#cal-next').addEventListener('click', () => { calendarMonth = next; renderCalendar(view); });
-  view.querySelector('#cal-today').addEventListener('click', () => { calendarMonth = new Date().toISOString().slice(0, 7); renderCalendar(view); });
+  view.querySelector('#cal-today').addEventListener('click', () => { calendarMonth = istMonthKey(); renderCalendar(view); });
   const gcBtn = view.querySelector('#cal-gcreate');
   if (gcBtn) gcBtn.addEventListener('click', () => openGoogleEventForm(view));
   // "+N more" on a crowded day expands that day's cell to show every chip.
@@ -1209,6 +1253,9 @@ async function renderCalendar(view) {
     } catch (e) { toast(e.message || 'Could not start the Google sign-in. Try again.'); }
   });
   view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
+  // Google event chips open the detail popup (title, time,
+  // description, attendees, Meet link) instead of jumping to Meet.
+  view.querySelectorAll('[data-gevent]').forEach((el) => el.addEventListener('click', () => openGoogleEvent(currentGoogleEvents[Number(el.dataset.gevent)])));
 }
 
 // Schedule a meet from the Calendar view. The lead picker lists only
