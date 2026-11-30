@@ -214,6 +214,61 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') document.querySelectorAll('.modal').forEach((m) => { m.hidden = true; });
 });
 
+// --- In-app confirmation dialog --------------------------------------
+// Replaces the native confirm dialog, which automation (and some mobile
+// flows) cannot answer — the Delete-lead button did nothing when
+// clicked because the native dialog never got an answer. This one is
+// a real modal in the page: mouse, touch, and keyboard all work.
+//   confirmDialog({ title, message, okLabel }) -> Promise<boolean>
+// OK resolves true; Cancel, the × button, backdrop click, and Escape
+// all resolve false. Only one confirm is ever open at a time — opening
+// a second one cancels the first (resolves false) instead of stacking.
+let confirmResolve = null;
+let confirmOnKey = null;
+function confirmDialog({ title, message, okLabel }) {
+  const modal = $('#confirm-modal');
+  if (!modal) return Promise.resolve(false);
+  if (confirmResolve) {
+    if (confirmOnKey) document.removeEventListener('keydown', confirmOnKey);
+    confirmOnKey = null;
+    confirmResolve(false);
+  }
+  $('#confirm-title').textContent = title || 'Confirm';
+  $('#confirm-message').textContent = message || '';
+  const okBtn = $('#confirm-ok');
+  okBtn.textContent = okLabel || 'Delete';
+  modal.hidden = false;
+  return new Promise((resolve) => {
+    confirmResolve = resolve;
+    const onKey = (e) => { if (e.key === 'Escape') close(false); };
+    // The backdrop listener must NOT be { once: true }: a click inside
+    // the card bubbles to the modal too, and once would consume the
+    // listener without closing — backdrop-cancel would silently stop
+    // working for that open. Remove it explicitly in close() instead.
+    const onBackdrop = (e) => { if (e.target === modal) close(false); };
+    const close = (result) => {
+      if (!confirmResolve) return;
+      const r = confirmResolve;
+      confirmResolve = null;
+      document.removeEventListener('keydown', onKey);
+      modal.removeEventListener('click', onBackdrop);
+      confirmOnKey = null;
+      modal.hidden = true;
+      r(result);
+    };
+    confirmOnKey = onKey;
+    okBtn.addEventListener('click', () => close(true), { once: true });
+    $('#confirm-cancel').addEventListener('click', () => close(false), { once: true });
+    $('#confirm-close').addEventListener('click', () => close(false), { once: true });
+    modal.addEventListener('click', onBackdrop);
+    document.addEventListener('keydown', onKey);
+    // Safe default for destructive actions: focus Cancel, so Enter
+    // never confirms by accident.
+    const cancelBtn = $('#confirm-cancel');
+    if (cancelBtn && cancelBtn.focus) cancelBtn.focus();
+  });
+}
+
 async function route() {
   if (!viewer()) { showLogin(); return; }
   const r = currentRoute();
@@ -298,6 +353,10 @@ function selectOptions(list, current) {
 // Worker returns; this ERP holds lead data only, so no ad-spend
 // figure is ever invented.
 let dashPeriod = 30; // days shown: 7 / 30 / 90
+// Render token: the dashboard re-renders from three API calls, so a
+// slow render started by an earlier tap must not overwrite a newer
+// one — each render bails out once a newer render has started.
+let dashRenderToken = 0;
 const OPEN_STAGES = ['New', 'Contacted', 'Discovery call', 'Proposal', 'Negotiation'];
 // IST calendar-day key (YYYY-MM-DD). firstContactAt is UTC ISO; a UTC
 // bucket would put a 2am-IST lead on the previous day.
@@ -377,12 +436,15 @@ function dailyChartSvg(series) {
 
 // --- Dashboard -------------------------------------------------------
 async function renderDashboard(view) {
+  const myToken = ++dashRenderToken;
   // Pipeline data feeds the Deal funnel card (stage counts + conversions).
   // The full scoped lead list feeds the period stats (hero KPIs, daily
   // chart, funnel, sources) — the Worker has no daily-series endpoint
   // and this is frontend-only by design.
   const [d, pipe] = await Promise.all([api('/api/dashboard', 'GET'), api('/api/pipeline', 'GET')]);
+  if (myToken !== dashRenderToken) return; // superseded by a newer render
   const allLeads = await loadLeads(true);
+  if (myToken !== dashRenderToken) return; // superseded by a newer render
   const nowMs = Date.now();
   const periodLeads = allLeads.filter((l) => inPeriod(l.firstContactAt, dashPeriod, nowMs));
   const f = funnelStats(periodLeads);
@@ -417,19 +479,23 @@ async function renderDashboard(view) {
       <div class="kpi" data-hero="qualified"><div class="kpi-num">${f.qualified}</div><div class="kpi-label">Qualified leads</div><div class="muted">${pctLabel(f.qualifiedPct)} of leads qualify</div></div>
       <div class="kpi" data-hero="callBooked"><div class="kpi-num">${f.callBooked}</div><div class="kpi-label">Calls booked</div><div class="muted">${pctLabel(f.callBookedPct)} of qualified</div></div>
       <div class="kpi" data-hero="won"><div class="kpi-num">${f.won}</div><div class="kpi-label">Won</div><div class="muted">${pctLabel(f.wonPct)} of calls booked</div></div>
-      <div class="kpi kpi-pipeline" data-hero="pipeline"><div class="kpi-num">${fmtINR(pipeValue)}</div><div class="kpi-label">Pipeline</div><div class="muted">${openDeals} open deals</div></div>
+      <div class="kpi kpi-pipeline" data-hero="pipeline"><div class="kpi-num">${fmtINR(pipeValue)}</div><div class="kpi-label">Pipeline</div><div class="muted">${openDeals} open deals</div>${pipeValue === 0 ? '<div class="kpi-hint">No deal values recorded yet — add a value when you open a lead</div>' : ''}</div>
+    </div>
+    <div class="action-cards">
+      <button class="action-card" data-action="needsHuman"><span class="action-num">${k.needsHuman}</span><span class="action-label">Needs human reply</span><span class="action-hint">Tap to open those leads</span></button>
+      <button class="action-card" data-action="hot"><span class="action-num">${k.hot}</span><span class="action-label">Hot leads</span><span class="action-hint">Tap to open those leads</span></button>
     </div>
     <div class="dash-grid">
       <div class="card"><h2>Leads and qualified leads per day</h2><div class="chart-legend"><span class="legend-qual">— Qualified</span><span class="legend-all">— All leads</span></div>${dailyChartSvg(series)}</div>
       <div class="card"><h2>Funnel</h2>${[
-        ['Leads', f.total, ''],
-        ['Qualified', f.qualified, f.qualifiedPct === null ? '' : `${f.qualifiedPct}% of leads`],
-        ['Calls booked', f.callBooked, f.callBookedPct === null ? '' : `${f.callBookedPct}% of qualified`],
-        ['Won', f.won, f.wonPct === null ? '' : `${f.wonPct}% of calls booked`],
-      ].map(([label, n, note]) => `<div class="funnel-step"><div class="funnel-row"><span>${label}</span><strong>${n}</strong></div><div class="funnel-track"><div class="funnel-fill" style="width:${f.total ? Math.max(n > 0 ? 3 : 0, Math.round((n / f.total) * 100)) : 0}%"></div></div>${note ? `<div class="muted">${note}</div>` : ''}</div>`).join('')}</div>
+        ['Leads', f.total, '', 'all'],
+        ['Qualified', f.qualified, f.qualifiedPct === null ? '' : `${f.qualifiedPct}% of leads`, 'qualified'],
+        ['Calls booked', f.callBooked, f.callBookedPct === null ? '' : `${f.callBookedPct}% of qualified`, 'callBooked'],
+        ['Won', f.won, f.wonPct === null ? '' : `${f.wonPct}% of calls booked`, 'won'],
+      ].map(([label, n, note, target]) => `<div class="funnel-step row-link" data-funnel="${target}"><div class="funnel-row"><span>${label}</span><strong>${n}</strong></div><div class="funnel-track"><div class="funnel-fill" style="width:${f.total ? Math.max(n > 0 ? 3 : 0, Math.round((n / f.total) * 100)) : 0}%"></div></div>${note ? `<div class="muted">${note}</div>` : ''}</div>`).join('')}</div>
     </div>
     <div class="dash-grid">
-      <div class="card"><h2>Leads by source</h2><div class="src-table"><div class="src-head"><span>Source</span><span>Leads</span><span>Qualified</span><span>Pipeline</span></div>${srcStats.map((s) => `<div class="src-row"><span>${esc(s.source)}</span><strong>${s.leads}</strong><span>${s.qualified}</span><strong>${fmtINR(s.pipeline)}</strong></div>`).join('') || '<p class="muted">No leads in this period.</p>'}</div></div>
+      <div class="card"><h2>Leads by source</h2><div class="src-table"><div class="src-head"><span>Source</span><span>Leads</span><span>Qualified</span><span>Pipeline</span></div>${srcStats.map((s) => `<div class="src-row row-link" data-src="${esc(s.source)}"><span>${esc(s.source)}</span><strong>${s.leads}</strong><span>${s.qualified}</span><strong>${fmtINR(s.pipeline)}</strong></div>`).join('') || '<p class="muted">No leads in this period.</p>'}</div></div>
       <div class="card"><h2>Pipeline by source</h2>${srcStats.filter((s) => s.pipeline > 0).map((s, i) => `<div class="pipe-src"><div class="pipe-src-row"><span>${esc(s.source)}</span><strong>${fmtINR(s.pipeline)} · ${totalPipe ? Math.round((s.pipeline / totalPipe) * 100) : 0}%</strong></div><div class="pipe-track"><div class="pipe-fill pipe-fill-${i % 3}" style="width:${totalPipe ? Math.max(2, Math.round((s.pipeline / totalPipe) * 100)) : 0}%"></div></div></div>`).join('') || '<p class="muted">No pipeline value yet — deal values are still ₹0 for most leads.</p>'}<p class="muted">Pipeline = open deal value by source.</p></div>
     </div>
     <h2 class="section-h">All KPIs — tap a number to open those leads</h2>
@@ -452,8 +518,8 @@ async function renderDashboard(view) {
       <div class="card"><h2>No follow-up set (${(d.unscheduledLeads || []).length})</h2>${unschedHtml}</div>
     </div>
     <div class="grid-2">
-      <div class="card"><h2>Funnel (lead status)</h2>${d.funnel.map((f) => `<div class="list-item">${esc(f.status)} — <strong>${f.count}</strong></div>`).join('') || '<p class="muted">No leads yet.</p>'}</div>
-      <div class="card"><h2>Sources</h2>${d.sources.map((s) => `<div class="list-item">${esc(s.source)} — <strong>${s.count}</strong></div>`).join('') || '<p class="muted">No leads yet.</p>'}</div>
+      <div class="card"><h2>Funnel (lead status)</h2>${d.funnel.map((f) => `<div class="list-item row-link" data-funnel-status="${esc(f.status)}">${esc(f.status)} — <strong>${f.count}</strong></div>`).join('') || '<p class="muted">No leads yet.</p>'}</div>
+      <div class="card"><h2>Sources</h2>${d.sources.map((s) => `<div class="list-item row-link" data-src="${esc(s.source)}">${esc(s.source)} — <strong>${s.count}</strong></div>`).join('') || '<p class="muted">No leads yet.</p>'}</div>
     </div>
     <div class="card"><h2>Deal funnel</h2><p class="muted">Count-based conversion between consecutive deal stages. Deal values are not used — most are still ₹0.</p>${FUNNEL_CHAIN.map((stage, i) => {
       const n = (pipe.stages[stage] || []).length;
@@ -486,10 +552,31 @@ async function renderDashboard(view) {
     goToLeads(t.view, t.aiStatus ? { aiStatus: t.aiStatus } : undefined);
   }));
   // Period toggle re-renders the hero stats for 7 / 30 / 90 days.
+  // The re-render is async (three API calls), so on a slow connection
+  // the first tap looked dead and needed a second tap: update the
+  // active state at once, then re-render. A failed render toasts
+  // instead of silently leaving the old numbers up.
   view.querySelectorAll('[data-period]').forEach((el) => el.addEventListener('click', () => {
     dashPeriod = Number(el.dataset.period) || 30;
-    renderDashboard(view);
+    view.querySelectorAll('[data-period]').forEach((b) => b.classList.toggle('active', b === el));
+    renderDashboard(view).catch((e) => toast(e.message));
   }));
+  // Action cards (mobile): the two numbers that need a human today.
+  view.querySelectorAll('[data-action]').forEach((el) => el.addEventListener('click', () => {
+    goToLeads(el.dataset.action === 'hot' ? 'hot' : 'needs-human');
+  }));
+  // Funnel steps open the matching Leads view.
+  view.querySelectorAll('[data-funnel]').forEach((el) => el.addEventListener('click', () => {
+    const t = el.dataset.funnel;
+    if (t === 'qualified') goToLeads('all', { status: 'Qualified' });
+    else if (t === 'callBooked') goToLeads('all', { aiStatus: 'Call booked' });
+    else if (t === 'won') goToLeads('won');
+    else goToLeads('all');
+  }));
+  // Lead-status funnel rows and every source row open the filtered
+  // Leads view — same filters the KPI cards already use.
+  view.querySelectorAll('[data-funnel-status]').forEach((el) => el.addEventListener('click', () => goToLeads('all', { status: el.dataset.funnelStatus })));
+  view.querySelectorAll('[data-src]').forEach((el) => el.addEventListener('click', () => goToLeads('all', { source: el.dataset.src })));
   // Hero KPI cards open the matching view, like the KPI cards below.
   const heroTarget = {
     total: () => goToLeads('all'),
@@ -952,7 +1039,8 @@ async function openLead(id) {
   });
   const del = $('#lm-delete');
   if (del) del.addEventListener('click', async () => {
-    if (!confirm('Delete this lead? This cannot be undone.')) return;
+    const ok = await confirmDialog({ title: 'Delete lead', message: 'Delete this lead? This cannot be undone.', okLabel: 'Delete lead' });
+    if (!ok) return;
     try { await api(`/api/leads/${id}`, 'DELETE'); toast('Lead deleted.'); $('#lead-modal').hidden = true; route(); } catch (e) { toast(e.message); }
   });
   // Schedule a meet for this lead (every role — a closer only ever
@@ -1612,7 +1700,8 @@ async function renderTeam(view) {
     try { await api(`/api/team/${m.id}`, 'PATCH', { active: !m.active }); renderTeam(view); } catch (e) { toast(e.message); }
   }));
   view.querySelectorAll('[data-del-member]').forEach((b) => b.addEventListener('click', async () => {
-    if (!confirm('Remove this team member? Their assigned leads stay in LeadsVault.')) return;
+    const ok = await confirmDialog({ title: 'Remove team member', message: 'Remove this team member? Their assigned leads stay in LeadsVault.', okLabel: 'Remove' });
+    if (!ok) return;
     try { await api(`/api/team/${b.dataset.delMember}`, 'DELETE'); renderTeam(view); } catch (e) { toast(e.message); }
   }));
 }

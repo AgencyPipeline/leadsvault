@@ -7,7 +7,7 @@
 <!-- Pre-paint theme: set data-theme before the CSS loads so the page
      never flashes the wrong theme. Default is light. -->
 <script>try{var __lvTheme=localStorage.getItem('lv_theme');if(__lvTheme==='dark')document.documentElement.setAttribute('data-theme','dark');}catch(e){}</script>
-<link rel="stylesheet" href="styles.css?v=18">
+<link rel="stylesheet" href="styles.css?v=19">
 </head>
 <body>
 <div id="app">
@@ -104,9 +104,26 @@
   </div>
 </div>
 
+<!-- In-app confirmation dialog. Replaces the native confirm dialog, which
+     automation (and some mobile flows) cannot answer — the Delete-lead
+     button did nothing when clicked because of it. -->
+<div id="confirm-modal" class="modal" hidden>
+  <div class="modal-card modal-small" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div class="modal-head">
+      <h2 id="confirm-title">Confirm</h2>
+      <button class="modal-close" id="confirm-close" aria-label="Cancel">×</button>
+    </div>
+    <p id="confirm-message"></p>
+    <div class="modal-actions">
+      <button id="confirm-ok" class="btn-danger">Delete</button>
+      <button id="confirm-cancel" class="btn-secondary">Cancel</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast" hidden></div>
 
 <script src="config.js?v=13"></script>
-<script src="app.js?v=18"></script>
+<script src="app.js?v=19"></script>
 </body>
 </html>
