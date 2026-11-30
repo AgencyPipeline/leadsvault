@@ -13,13 +13,20 @@ const NEXT_ACTIONS = ['Call', 'WhatsApp message', 'Send proposal', 'Book discove
 const DEAL_STAGES = ['New', 'Contacted', 'Discovery call', 'Proposal', 'Negotiation', 'Won', 'Lost'];
 // Conversion chain for the deal funnel (Lost is terminal, not a step).
 const FUNNEL_CHAIN = ['New', 'Contacted', 'Discovery call', 'Proposal', 'Negotiation', 'Won'];
-const ROLES = ['Admin', 'Manager', 'Closer', 'Pre-qualifier'];
+const ROLES = ['Superadmin', 'Admin', 'Manager', 'Closer', 'Pre-qualifier'];
 const DEPARTMENTS = ['Closing', 'Pre-qualification', 'Operations', 'Management'];
 
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const token = () => localStorage.getItem('lv_token') || '';
 const viewer = () => JSON.parse(localStorage.getItem('lv_viewer') || 'null');
+// Role helpers — hierarchy: Superadmin > Admin > Manager > Closer /
+// Pre-qualifier. Superadmin has every option Admin has, plus it is the
+// ONLY role that manages roles (see renderTeam). These only hide UI;
+// the Worker enforces every gate server-side.
+const isSuperadmin = () => viewer() && viewer().role === 'Superadmin';
+const isAdminOrSuperadmin = () => viewer() && (viewer().role === 'Superadmin' || viewer().role === 'Admin');
+const isManagerOrAbove = () => viewer() && (viewer().role === 'Superadmin' || viewer().role === 'Admin' || viewer().role === 'Manager');
 
 let leadsCache = [];
 let leadsView = 'all';
@@ -55,19 +62,20 @@ async function showApp() {
   $('#main-view').hidden = false;
   const v = viewer();
   $('#viewer-info').textContent = v ? `${v.name || v.email} (${v.role})` : '';
-  // Role gating: Team/Settings are Admin-only in the UI (server enforces too).
+  // Role gating: Team/Settings are Admin + Superadmin in the UI (the
+  // server enforces it too). Superadmin sees everything Admin sees.
   document.querySelectorAll('[data-admin-only]').forEach((el) => {
-    el.style.display = v && v.role === 'Admin' ? '' : 'none';
+    el.style.display = isAdminOrSuperadmin() ? '' : 'none';
   });
-  // The Activity Log is Admin + Manager only (server enforces too);
-  // closers and pre-qualifiers never see it, so hide the nav item
-  // for them.
+  // The Activity Log is Admin + Manager + Superadmin only (server
+  // enforces too); closers and pre-qualifiers never see it, so hide
+  // the nav item for them.
   document.querySelectorAll('[data-admin-manager-only]').forEach((el) => {
-    el.style.display = v && (v.role === 'Admin' || v.role === 'Manager') ? '' : 'none';
+    el.style.display = isManagerOrAbove() ? '' : 'none';
   });
   // Closers and pre-qualifiers work queues — they never add leads or
   // sync the sheet (the server enforces it too); hide the buttons.
-  const canWrite = v && (v.role === 'Admin' || v.role === 'Manager');
+  const canWrite = isManagerOrAbove();
   $('#btn-add-lead').style.display = canWrite ? '' : 'none';
   $('#btn-sync').style.display = canWrite ? '' : 'none';
   // A pre-qualifier opens straight onto their queue (unassigned leads).
@@ -393,7 +401,7 @@ async function openLead(id) {
   const data = await api(`/api/leads/${id}`, 'GET');
   const l = data.lead;
   $('#lead-modal-title').textContent = `${l.fullName || 'No name'} · ${l.whatsappNumber}`;
-  const team = viewer() && (viewer().role === 'Admin' || viewer().role === 'Manager')
+  const team = isManagerOrAbove()
     ? await api('/api/team', 'GET').catch(() => ({ members: [] }))
     : { members: [] };
   const ownerOptions = ['<option value="">Unassigned</option>'].concat(team.members.map((m) => `<option value="${esc(m.name)}" ${m.name === l.owner ? 'selected' : ''}>${esc(m.name)}</option>`)).join('');
@@ -432,13 +440,14 @@ async function openLead(id) {
     <div class="modal-actions">
       <button id="lm-save" class="btn-primary">Save</button>
       <button id="lm-brief" class="btn-secondary">Regenerate brief</button>
-      ${viewer() && viewer().role === 'Admin' ? '<button id="lm-delete" class="btn-danger">Delete lead</button>' : ''}
+      ${isAdminOrSuperadmin() ? '<button id="lm-delete" class="btn-danger">Delete lead</button>' : ''}
     </div>
-    ${viewer() && (viewer().role === 'Admin' || viewer().role === 'Manager') ? '<div id="lm-timeline"><h3>Timeline</h3><p class="muted">Loading…</p></div>' : ''}`;
+    ${isManagerOrAbove() ? '<div id="lm-timeline"><h3>Timeline</h3><p class="muted">Loading…</p></div>' : ''}`;
   $('#lead-modal').hidden = false;
-  // Per-lead timeline (Admin/Manager only — the endpoint is closed to
-  // closers and pre-qualifiers, so they get no Timeline section at all).
-  if (viewer() && (viewer().role === 'Admin' || viewer().role === 'Manager')) {
+  // Per-lead timeline (Superadmin/Admin/Manager only — the endpoint
+  // is closed to closers and pre-qualifiers, so they get no Timeline
+  // section at all).
+  if (isManagerOrAbove()) {
     api(`/api/activity-log?lead_id=${id}&limit=100`, 'GET').then((data) => {
       const el = $('#lm-timeline');
       if (!el) return;
@@ -661,7 +670,7 @@ let calendarMonth = new Date().toISOString().slice(0, 7);
 
 async function renderCalendar(view) {
   const data = await api(`/api/calendar?month=${calendarMonth}`, 'GET');
-  const isPrivileged = viewer() && (viewer().role === 'Admin' || viewer().role === 'Manager');
+  const isPrivileged = isManagerOrAbove();
   let gcalHtml = '';
   if (isPrivileged) {
     try {
@@ -755,24 +764,35 @@ async function renderReports(view) {
 }
 
 // --- Team ------------------------------------------------------------
+// Role management is Superadmin-only (server-enforced): only a
+// Superadmin sees the role controls — the Role field on the add form
+// and the per-member role dropdown. An Admin sees the same member list
+// and keeps Activate/Deactivate + Remove, but never on a Superadmin
+// row, and a member they add joins as Closer (no role is sent; the
+// server defaults to Closer). The owner (Monish) is Superadmin by
+// email, not a roster row, so no Team action can ever demote or
+// remove him.
 async function renderTeam(view) {
   const data = await api('/api/team', 'GET');
-  view.innerHTML = `<h1>Team</h1><p class="sub">Only the admin sees this. Closers log in with their email + code and see only their own assigned leads; pre-qualifiers see only the unassigned queue and can only mark leads Qualified / Not qualified.</p>
+  const superadmin = isSuperadmin();
+  view.innerHTML = `<h1>Team</h1><p class="sub">Only Admin and Superadmin see this. Closers log in with their email + code and see only their own assigned leads; pre-qualifiers see only the unassigned queue and can only mark leads Qualified / Not qualified. <strong>Only a Superadmin can assign or change roles</strong> — promote someone to Admin, demote an Admin, assign Manager / Closer / Pre-qualifier, or create and remove Superadmins. An Admin adds members as Closer and cannot touch Superadmins.</p>
     <div class="card"><h2>Add team member</h2>
       <div class="form-grid">
         <div>${fieldRow('Name', '<input id="tm-name">')}</div>
         <div>${fieldRow('Email', '<input id="tm-email" type="email">')}</div>
-        <div>${fieldRow('Role', `<select id="tm-role">${selectOptions(ROLES, 'Closer')}</select>`)}</div>
+        ${superadmin ? `<div>${fieldRow('Role', `<select id="tm-role">${selectOptions(ROLES, 'Closer')}</select>`)}</div>` : ''}
         <div>${fieldRow('Department', `<select id="tm-dept">${selectOptions(DEPARTMENTS, 'Closing')}</select>`)}</div>
       </div>
+      ${superadmin ? '' : '<p class="muted">New members join as Closer — only a Superadmin can assign a different role.</p>'}
       <button id="tm-add" class="btn-primary" style="width:auto;">Add member</button>
     </div>
     <div class="card"><h2>Members (${data.members.length})</h2>
       ${data.members.map((m) => `<div class="list-item">
-        <strong>${esc(m.name)}</strong> · ${esc(m.email)} · ${esc(m.role)} · ${esc(m.department || '—')} · ${m.active ? 'Active' : 'Inactive'}
+        <strong>${esc(m.name)}</strong> · ${esc(m.email)} · ${superadmin ? `<select data-role-member="${m.id}" title="Change role (Superadmin only)">${selectOptions(ROLES, m.role)}</select>` : esc(m.role)} · ${esc(m.department || '—')} · ${m.active ? 'Active' : 'Inactive'}
+        ${m.role === 'Superadmin' && !superadmin ? '<span class="muted"> · Superadmin — only a Superadmin can change or remove this member.</span>' : ''}
         <span style="float:right">
-          <button class="btn-link" data-toggle-member="${m.id}">${m.active ? 'Deactivate' : 'Activate'}</button>
-          <button class="btn-link" data-del-member="${m.id}" style="color:var(--red);">Remove</button>
+          ${(m.role === 'Superadmin' && !superadmin) ? '' : `<button class="btn-link" data-toggle-member="${m.id}">${m.active ? 'Deactivate' : 'Activate'}</button>
+          <button class="btn-link" data-del-member="${m.id}" style="color:var(--red);">Remove</button>`}
         </span>
       </div>`).join('') || '<p class="muted">No team members yet. Add your first closer above.</p>'}
     </div>`;
@@ -781,11 +801,27 @@ async function renderTeam(view) {
     const email = $('#tm-email').value.trim();
     if (!name || !email) { toast('Name and email are required.'); return; }
     try {
-      await api('/api/team', 'POST', { name, email, role: $('#tm-role').value, department: $('#tm-dept').value });
+      // Role is sent ONLY by a Superadmin. An Admin's member is
+      // created without a role and joins as Closer (server default);
+      // sending a role as Admin would be rejected by the server.
+      const body = { name, email, department: $('#tm-dept').value };
+      if (superadmin) body.role = $('#tm-role').value;
+      await api('/api/team', 'POST', body);
       toast('Member added. They can now log in with their email + code.');
       renderTeam(view);
     } catch (e) { toast(e.message); }
   });
+  // Per-member role changes — Superadmin only. The server rejects the
+  // same call from any other role, so this control is never shown to
+  // them in the first place.
+  view.querySelectorAll('[data-role-member]').forEach((sel) => sel.addEventListener('change', async () => {
+    const m = data.members.find((x) => x.id === Number(sel.dataset.roleMember));
+    try {
+      await api(`/api/team/${m.id}`, 'PATCH', { role: sel.value });
+      toast(`Role of ${m.name} changed to ${sel.value}.`);
+      renderTeam(view);
+    } catch (e) { toast(e.message); renderTeam(view); }
+  }));
   view.querySelectorAll('[data-toggle-member]').forEach((b) => b.addEventListener('click', async () => {
     const m = data.members.find((x) => x.id === Number(b.dataset.toggleMember));
     try { await api(`/api/team/${m.id}`, 'PATCH', { active: !m.active }); renderTeam(view); } catch (e) { toast(e.message); }
