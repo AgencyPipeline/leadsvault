@@ -436,9 +436,19 @@ function calendarFilterHtml(availableCals, calFilter) {
 // it, when). A lead with no audit entries at all gets the explicit
 // fallback line instead of an empty list — the flag came from the
 // sheet sync, not from a recorded edit.
-function pendingEditsHtml(edits) {
-  if (!edits || !edits.length) return '<p class="muted">No pending edits — everything in the ERP has reached the sheet.</p>';
-  const rows = edits.map(({ lead, changes }) => {
+// Four states, kept distinct on purpose: a failed load must NEVER
+// render the all-clear text — that hid a real pending edit (Fida,
+// 1 Dec) while the Worker had no /api/pending-edits endpoint and
+// the fetch 404'd. loadState is 'loading' | 'loaded' | 'failed';
+// when omitted it is derived from edits (null/undefined edits =
+// failed, an array = loaded).
+function pendingEditsHtml(edits, loadState) {
+  const state = loadState || (edits ? 'loaded' : 'failed');
+  if (state === 'failed') return '<p class="muted">Couldn\'t load pending edits — check after the next sync.</p>';
+  if (state === 'loading') return '<p class="muted">Loading pending edits…</p>';
+  const list = edits || [];
+  if (!list.length) return '<p class="muted">No pending edits — everything in the ERP has reached the sheet.</p>';
+  const rows = list.map(({ lead, changes }) => {
     const first = (changes && changes[0]) || null;
     const who = first ? `${esc(first.actorName || first.actorEmail || 'Unknown')}${first.actorRole ? ` (${esc(first.actorRole)})` : ''}` : '';
     const when = first && first.at ? esc(fmtDate(first.at)) : '';
@@ -449,7 +459,7 @@ function pendingEditsHtml(edits) {
       <span class="muted">${esc(lead.leadStatus || '')}${lead.owner ? ` · Owner: ${esc(lead.owner)}` : ''}${who ? ` · ${who}` : ''}${when ? ` · ${when}` : ''}</span>
       <div class="pending-changes">${changeLines}</div></div>`;
   });
-  return `<p><strong>${edits.length} lead(s) with local edits waiting to push.</strong> <button class="btn-link" data-action="pending-edits">View in Leads</button></p><div class="pending-list">${rows.join('')}</div>`;
+  return `<p><strong>${list.length} lead(s) with local edits waiting to push.</strong> <button class="btn-link" data-action="pending-edits">View in Leads</button></p><div class="pending-list">${rows.join('')}</div>`;
 }
 
 // Pure: the push half of a sync/push response, appended to the
@@ -1194,11 +1204,13 @@ async function openLead(id) {
   const isPrequal = viewer() && viewer().role === 'Pre-qualifier';
   const formHtml = isPrequal ? `
     <div class="form-grid">
+      ${fieldRow('WhatsApp number', phoneFieldHtml(l))}
       ${fieldRow('Lead status', `<select id="lm-status"><option value="Qualified" ${l.leadStatus === 'Qualified' ? 'selected' : ''}>Qualified</option><option value="Disqualified" ${l.leadStatus === 'Disqualified' ? 'selected' : ''}>Not qualified</option></select>`)}
       ${fieldRow('Reason', `<select id="lm-reason"><option value="">—</option>${selectOptions(REASONS, l.reason)}</select>`)}
     </div>
     <p class="muted">As a pre-qualifier you can only mark this lead Qualified / Not qualified and set the reason. Your decision is recorded with your name and time in the lead's Timeline (visible to Admin/Manager).</p>` : `
     <div class="form-grid">
+      ${fieldRow('WhatsApp number', phoneFieldHtml(l))}
       ${fieldRow('Full name', `<input id="lm-name" value="${esc(l.fullName)}">`)}
       ${fieldRow('Business', `<input id="lm-business" value="${esc(l.business)}">`)}
       ${fieldRow('Source', `<select id="lm-source">${selectOptions(SOURCES, l.source)}</select>`)}
@@ -1227,6 +1239,8 @@ async function openLead(id) {
       ${isAdminOrSuperadmin() ? '<button id="lm-delete" class="btn-danger">Delete lead</button>' : ''}
     </div>
     <div id="lm-meet"></div>
+    ${logCallBoxHtml()}
+    <div id="lm-txns"><h3>Transactions &amp; notes</h3><p class="muted">Loading…</p></div>
     ${isManagerOrAbove() ? '<div id="lm-timeline"><h3>Timeline</h3><p class="muted">Loading…</p></div>' : ''}`;
   $('#lead-modal').hidden = false;
   // Per-lead timeline (Superadmin/Admin/Manager only — the endpoint
@@ -1247,6 +1261,22 @@ async function openLead(id) {
       if (el) el.innerHTML = '<h3>Timeline</h3><p class="muted">Could not load the timeline.</p>';
     });
   }
+  // Tap-to-call: one button, beside the phone field. It never dials
+  // directly — confirmAndCall shows the name + number first.
+  const callBtn = $('#lm-call');
+  if (callBtn) callBtn.addEventListener('click', () => confirmAndCall(l));
+  // Log a call: outcome + optional note; attempts +1, Last Contact =
+  // now, outcome appended to notes (pushes to the sheet like any
+  // other edit). Re-opens the lead so attempts/notes refresh.
+  const lcSave = $('#lc-save');
+  if (lcSave) lcSave.addEventListener('click', async () => {
+    try {
+      await api(`/api/leads/${id}/log-call`, 'POST', { outcome: $('#lc-outcome').value, note: $('#lc-note').value });
+      toast('Call logged.');
+      openLead(id);
+    } catch (e) { toast(e.message); }
+  });
+  renderLeadTxns(id);
   $('#lm-save').addEventListener('click', async () => {
     try {
       // A pre-qualifier sends only the qualification decision; the
@@ -2081,8 +2111,8 @@ async function renderTeam(view) {
 // --- Settings --------------------------------------------------------
 async function renderSettings(view) {
   // Batch 17: the pending-edits fetch must never break Settings —
-  // a failure here degrades to "no list" (the count above still
-  // shows), so it is caught to null.
+  // a failure is caught to null and the card renders the failed
+  // state, never the all-clear text (the count above still shows).
   const [sync, dq, pe] = await Promise.all([api('/api/sync-status', 'GET'), api('/api/data-quality', 'GET'), api('/api/pending-edits', 'GET').catch(() => null)]);
   // Batch 17: a sync from Settings must refresh the topbar highlight
   // at once — renderSettings re-fetches the status after every sync,
@@ -2100,7 +2130,7 @@ async function renderSettings(view) {
         <button id="set-briefs" class="btn-secondary">Regenerate all briefs</button>
       </div>
     </div>
-    <div class="card"><h2>Pending edits</h2>${pendingEditsHtml(pe && pe.edits)}</div>
+    <div class="card"><h2>Pending edits</h2>${pendingEditsHtml(pe && pe.edits, pe === null ? 'failed' : 'loaded')}</div>
     <div class="card"><h2>Data quality</h2>
       <p>Duplicate numbers: <strong>${dq.duplicateGroups.length}</strong>${dq.duplicateGroups.length ? ' — ' + dq.duplicateGroups.map((g) => `${esc(g.number)} ×${g.count}`).join(', ') : ''}</p>
       <p>Missing business: <strong>${dq.missingBusiness}</strong> · Missing need: <strong>${dq.missingNeed}</strong> · Missing first contact: <strong>${dq.missingFirstContact}</strong></p>
@@ -2148,6 +2178,252 @@ function handleGcalReturn() {
     if (result === 'connected') toast('Google Calendar connected.');
     else toast('Google Calendar could not be connected' + (GCAL_ERROR_MESSAGES[reason] ? ': ' + GCAL_ERROR_MESSAGES[reason] : reason ? ' (' + reason + ').' : '.'));
   }, 150);
+}
+
+// --- Transactions & notes (Batch 19) ----------------------------------
+// A transaction is money (or a deal move) WITH a note attached. The
+// note is typed, or dictated by voice and confirmed before saving.
+// Language is tagged, never translated: Hindi (Devanagari), Hinglish
+// (roman Hindi), English.
+const TXN_TYPES = ['payment_received', 'advance', 'expense', 'deal_movement', 'note'];
+const TXN_LABELS = { payment_received: 'Payment received', advance: 'Advance', expense: 'Expense', deal_movement: 'Deal movement', note: 'Note' };
+const TXN_LANG_LABELS = { hi: 'हिन्दी', hinglish: 'Hinglish', en: 'English' };
+// Display tag only — the note text itself is never changed. Devanagari
+// script means Hindi; common roman-Hindi words mean Hinglish (the word
+// list is deliberately short and unambiguous — English words that
+// happen to look Hindi, like "me" or "call", are NOT in it, or every
+// English note mentioning a call would be tagged Hinglish).
+const HINGLISH_WORDS = new Set(['hai', 'hain', 'nahi', 'nahin', 'kiya', 'hoga', 'hogi', 'paisa', 'paise', 'lakh', 'hazaar', 'hazar', 'bhai', 'karo', 'chahiye', 'batao', 'theek', 'haan', 'kya', 'kaise', 'mera', 'meri', 'tumhara', 'aapka', 'baat', 'kaam', 'acha', 'accha', 'bilkul', 'zaroor', 'abhi', 'kal', 'aaj', 'tha', 'thi', 'raha', 'rahe', 'rahi', 'matlab', 'samajh', 'liye', 'wala', 'wali', 'wale']);
+function detectLanguage(text) {
+  const t = String(text || '').trim();
+  if (!t) return '';
+  if (/[\u0900-\u097F]/.test(t)) return 'hi';
+  const words = t.toLowerCase().replace(/[^a-z\s]/g, ' ').split(/\s+/).filter(Boolean);
+  if (words.some((w) => HINGLISH_WORDS.has(w))) return 'hinglish';
+  return 'en';
+}
+// Today in IST (YYYY-MM-DD) — the transaction date default and the
+// future-date check both use IST, not UTC.
+function txnTodayIst() { return new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }); }
+// Client-side mirror of the server's transaction rules
+// (worker/src/transactions.js validateTransaction). The server is the
+// authority; this only gives instant feedback before the request.
+function validateTxnInput({ type, amount, txn_date, note }) {
+  if (!TXN_TYPES.includes(type)) return 'Choose a transaction type.';
+  const hasAmt = amount !== '' && amount !== null && amount !== undefined;
+  const amt = Number(amount);
+  if (type === 'note') {
+    if (hasAmt && amt !== 0) return 'A note has no amount.';
+  } else if (type === 'deal_movement') {
+    if (hasAmt && (!Number.isInteger(amt) || amt < 0)) return 'Amount must be a whole number of rupees (0 or more).';
+  } else if (!hasAmt || !Number.isInteger(amt) || amt <= 0) {
+    return 'Amount must be a whole number of rupees above 0.';
+  }
+  if (!txn_date || !/^\d{4}-\d{2}-\d{2}$/.test(txn_date) || isNaN(new Date(txn_date + 'T00:00:00Z').getTime())) return 'Pick a valid date.';
+  if (txn_date > txnTodayIst()) return 'The date cannot be in the future.';
+  if (type === 'note' && !String(note || '').trim()) return 'Write the note first.';
+  if (String(note || '').length > 2000) return 'The note is too long (2000 characters max).';
+  return null;
+}
+
+// --- Voice notes (Batch 19) ------------------------------------------
+// The browser's free Web Speech API — no key, no upload, no cost.
+// Chrome / Edge on desktop and Android, hi-IN + en-IN. Firefox has
+// no SpeechRecognition, so the mic button disables itself there and
+// the note is typed instead. The transcript streams into the note
+// box as editable text; NOTHING is saved until the user taps Save,
+// so a misheard amount can never be recorded — and the amount is
+// never filled in from voice at all: it is always typed by hand.
+// Audio goes to the browser maker's speech service in Chrome (the
+// same service as Google Assistant); nothing is stored by LeadsVault.
+function speechRecognitionCtor() {
+  return (typeof window !== 'undefined' && (window.SpeechRecognition || window.webkitSpeechRecognition)) || null;
+}
+function voiceNoteSupported() { return !!speechRecognitionCtor(); }
+let voiceRec = null;
+let voiceRecBtn = null;
+function stopVoiceNote() {
+  try { if (voiceRec) voiceRec.stop(); } catch (_) { /* already stopped */ }
+  voiceRec = null;
+  if (voiceRecBtn) { voiceRecBtn.textContent = 'Dictate note'; voiceRecBtn.classList.remove('recording'); voiceRecBtn = null; }
+}
+// Starts dictation into the given textarea. Returns true when the
+// recognizer started, false when the browser has none. `lang` is the
+// recognition language ('hi-IN' for Hindi/Hinglish, 'en-IN' for
+// English) — it only steers the recognizer; the saved language tag
+// is detected from the final text by detectLanguage().
+function startVoiceNote({ lang, textarea, statusEl, micBtn }) {
+  const Ctor = speechRecognitionCtor();
+  if (!Ctor) return false;
+  if (voiceRec) stopVoiceNote();
+  const rec = new Ctor();
+  rec.lang = lang || 'hi-IN';
+  rec.interimResults = true;
+  rec.continuous = true;
+  let base = textarea.value ? textarea.value.replace(/\s+$/, '') + ' ' : '';
+  rec.onresult = (e) => {
+    let finalText = '';
+    let interim = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      const r = e.results[i];
+      if (r.isFinal) finalText += r[0].transcript;
+      else interim += r[0].transcript;
+    }
+    if (finalText) base += finalText;
+    textarea.value = (base + interim).trimStart();
+  };
+  rec.onerror = (e) => {
+    if (statusEl) statusEl.textContent = e.error === 'not-allowed'
+      ? 'Microphone blocked — allow mic access in the browser, or type the note.'
+      : 'Voice typing stopped — type the note instead.';
+    stopVoiceNote();
+  };
+  rec.onend = () => { if (voiceRec === rec) stopVoiceNote(); };
+  try { rec.start(); } catch (_) { return false; }
+  voiceRec = rec;
+  voiceRecBtn = micBtn || null;
+  if (micBtn) { micBtn.textContent = 'Listening… tap to stop'; micBtn.classList.add('recording'); }
+  if (statusEl) statusEl.textContent = '';
+  return true;
+}
+
+// --- Tap-to-call (Batch 19) ------------------------------------------
+// The Call button lives in ONE place only: the lead detail panel, in
+// the fields area beside the phone number field. It is NOT on table
+// rows or kanban cards (a scrolling thumb must never dial), and the
+// number itself is plain text everywhere — never a link. Tapping
+// Call never dials directly: it opens the in-app confirm with the
+// lead's name + full number (Call / Cancel), and only the Call
+// button there dials, through a plain tel: link — free, opens the
+// phone dialer, no telephony provider. The confirm focuses Cancel
+// by default, so Enter never dials by accident.
+function telHref(number) {
+  const digits = String(number || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.length === 10) return 'tel:+91' + digits;
+  return 'tel:+' + digits;
+}
+function dialNumber(number) {
+  const href = telHref(number);
+  if (href) window.location.href = href;
+}
+const CALL_OUTCOMES = ['Connected', 'No answer', 'Busy', 'Callback requested'];
+async function confirmAndCall(lead) {
+  const number = lead.whatsappNumber || '';
+  if (!telHref(number)) { toast('No phone number on this lead.'); return false; }
+  const name = lead.fullName || number;
+  const ok = await confirmDialog({ title: `Call ${name}?`, message: `Call ${number}?`, okLabel: 'Call' });
+  if (!ok) return false;
+  dialNumber(number);
+  // After a confirmed call, surface the log-call box so the outcome
+  // can be recorded while it is fresh.
+  const box = $('#lm-logcall');
+  if (box) {
+    box.classList.add('highlight');
+    if (box.scrollIntoView) box.scrollIntoView({ block: 'nearest' });
+  }
+  return true;
+}
+// The phone field row in the lead detail panel: plain-text number +
+// the one Call button. `lead` is the lead object.
+function phoneFieldHtml(lead) {
+  return `<span class="phone-number">${esc(lead.whatsappNumber || '—')}</span> <button type="button" class="btn-call" id="lm-call">Call</button>`;
+}
+
+// --- Transactions section in the lead detail panel (Batch 19) --------
+// Pure HTML for the section (tested in test-batch19.mjs): totals,
+// the entries in time order, and the add form. The mic button is
+// disabled when the browser has no SpeechRecognition.
+function txnSectionHtml(data) {
+  const t = data.totals || { count: 0, paid: 0, advances: 0, expenses: 0, collected: 0, dealValue: 0 };
+  const rows = (data.transactions || []).map((txn) => `<div class="list-item txn-item">
+    <strong>${esc(TXN_LABELS[txn.type] || txn.type)}</strong>${txn.amount ? ` · ${fmtINR(txn.amount)}` : ''} <span class="muted">${esc((txn.txnDate || '').slice(0, 10))}</span>
+    ${txn.language ? ` <span class="pill lang-pill">${esc(TXN_LANG_LABELS[txn.language] || txn.language)}</span>` : ''}
+    ${txn.note ? `<div>${esc(txn.note)}</div>` : ''}
+    <div class="muted">${esc(txn.recordedBy || '')}${txn.synced ? '' : ' · Not synced to sheet yet'}</div>
+  </div>`).join('');
+  return `<h3>Transactions &amp; notes</h3>
+  <p class="muted">Deal value ${fmtINR(t.dealValue)} · Collected ${fmtINR(t.collected)} · Expenses ${fmtINR(t.expenses)} · ${t.count} entries</p>
+  ${rows || '<p class="muted">No transactions or notes yet.</p>'}
+  <div class="card txn-form"><h3>Add transaction / note</h3>
+    <div class="form-grid">
+      ${fieldRow('Type', `<select id="txn-type">${TXN_TYPES.map((ty) => `<option value="${ty}">${TXN_LABELS[ty]}</option>`).join('')}</select>`)}
+      ${fieldRow('Amount (₹)', `<input id="txn-amount" type="number" min="0" step="1" placeholder="e.g. 50000">`)}
+      ${fieldRow('Date', `<input id="txn-date" type="date" value="${txnTodayIst()}">`)}
+      <div class="full">${fieldRow('Note', `<textarea id="txn-note" rows="3" placeholder="Type the note, or dictate it with the mic."></textarea>`)}
+      <div class="txn-voice-row">
+        <button type="button" class="btn-secondary mic-btn" id="txn-mic"${voiceNoteSupported() ? '' : ' disabled'}>Dictate note</button>
+        <select id="txn-lang" aria-label="Dictation language"><option value="hi-IN">Hinglish / Hindi</option><option value="en-IN">English</option></select>
+        <span class="muted" id="txn-voice-status">${voiceNoteSupported() ? '' : 'Voice typing needs Chrome or Edge — type the note instead.'}</span>
+      </div></div>
+    </div>
+    <p class="muted">The note is saved exactly as shown — check the dictated text before saving. The amount is always typed by hand, never taken from voice.</p>
+    <div class="modal-actions"><button id="txn-save" class="btn-primary">Save transaction</button></div>
+  </div>`;
+}
+async function renderLeadTxns(id) {
+  const el = $('#lm-txns');
+  if (!el) return;
+  try {
+    const data = await api(`/api/leads/${id}/transactions`, 'GET');
+    el.innerHTML = txnSectionHtml(data);
+    bindTxnForm(el, id);
+  } catch (e) {
+    el.innerHTML = '<h3>Transactions &amp; notes</h3><p class="muted">Could not load transactions.</p>';
+  }
+}
+function bindTxnForm(el, id) {
+  const micBtn = el.querySelector('#txn-mic');
+  if (micBtn) micBtn.addEventListener('click', () => {
+    if (voiceRec) { stopVoiceNote(); return; }
+    const started = startVoiceNote({
+      lang: el.querySelector('#txn-lang').value,
+      textarea: el.querySelector('#txn-note'),
+      statusEl: el.querySelector('#txn-voice-status'),
+      micBtn,
+    });
+    if (!started) toast('Voice typing is not supported in this browser. Type the note instead.');
+  });
+  const saveBtn = el.querySelector('#txn-save');
+  if (!saveBtn) return;
+  // One transaction id per form: a retried save reuses it, so the
+  // server returns the original row instead of recording the money
+  // twice. A fresh id is minted on the next render.
+  const txnId = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : '';
+  saveBtn.addEventListener('click', async () => {
+    const noteEl = el.querySelector('#txn-note');
+    const input = {
+      type: el.querySelector('#txn-type').value,
+      amount: el.querySelector('#txn-amount').value,
+      txn_date: el.querySelector('#txn-date').value,
+      note: noteEl.value,
+      language: detectLanguage(noteEl.value),
+      txn_id: txnId,
+    };
+    const err = validateTxnInput(input);
+    if (err) { toast(err); return; }
+    saveBtn.disabled = true;
+    try {
+      const data = await api(`/api/leads/${id}/transactions`, 'POST', input);
+      toast('Transaction saved.');
+      const v = $('#lm-value');
+      if (v && data.totals) v.value = data.totals.dealValue;
+      await renderLeadTxns(id);
+    } catch (e) { toast(e.message); }
+    finally { saveBtn.disabled = false; }
+  });
+}
+
+// --- Log a call (Batch 19) -------------------------------------------
+function logCallBoxHtml() {
+  return `<div id="lm-logcall" class="card"><h3>Log call</h3>
+  <p class="muted">After a call, record how it went. This adds 1 to Contact Attempts and sets Last Contact to now.</p>
+  <div class="form-grid">
+    ${fieldRow('Outcome', `<select id="lc-outcome">${CALL_OUTCOMES.map((o) => `<option>${o}</option>`).join('')}</select>`)}
+    ${fieldRow('Note (optional)', `<input id="lc-note" maxlength="500" placeholder="e.g. asked to call back Tuesday">`)}
+  </div>
+  <div class="modal-actions"><button id="lc-save" class="btn-secondary">Log call</button></div>
+  </div>`;
 }
 
 // --- Boot ------------------------------------------------------------
