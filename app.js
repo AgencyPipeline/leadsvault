@@ -70,7 +70,7 @@ let openLeadRecord = null;
 let meetingLogsMeetings = [];
 let leadsView = 'all';
 let leadsMode = 'table';
-let leadsFilters = { search: '', status: '', aiStatus: '', source: '', need: '' };
+let leadsFilters = { search: '', status: '', aiStatus: '', source: '', need: '', date: '', dealStage: '' };
 
 function toast(msg) {
   const t = $('#toast');
@@ -1196,8 +1196,30 @@ function dailySeries(leads, days, nowMs) {
   }
   return [...buckets.values()];
 }
+// Batch 31: "1 Dec 2026" for a YYYY-MM-DD IST day key — chart
+// tooltip + Leads date chip.
+function chartDayLabel(key) {
+  return new Date(key + 'T00:00:00+05:30').toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' });
+}
+// Batch 31: the tooltip line for one chart day.
+function chartDayTip(d) {
+  return `${chartDayLabel(d.date)} — ${d.total} lead${d.total === 1 ? '' : 's'} · ${d.qualified} qualified`;
+}
+// Batch 31: one tap/click on a chart day. A mouse click opens the
+// filtered Leads view at once (the hover already showed the numbers);
+// a touch tap shows the tooltip first and opens on the second tap of
+// the same day, so the numbers are readable on a phone before the
+// view changes. Returns the action + the new armed day.
+function chartDayTap(armedDay, dayKey, pointerType) {
+  if (pointerType === 'mouse' || pointerType === 'pen' || armedDay === dayKey) return { action: 'open', armedDay: '' };
+  return { action: 'tip', armedDay: dayKey };
+}
 // Two-line SVG chart (grey = all leads, blue + fill = qualified).
 // Pure string output — no chart library, no network.
+// Batch 31: each day gets an invisible hit rect (the tap target) and
+// a visible dot on each line, so the chart is interactive: hover /
+// tap a day for its numbers, click / second tap to open the Leads
+// view filtered to leads created that day.
 function dailyChartSvg(series) {
   if (!series || !series.length) return '';
   const W = 600, H = 200, PL = 34, PB = 22, PT = 10, PR = 8;
@@ -1209,7 +1231,17 @@ function dailyChartSvg(series) {
   const label = (d) => new Date(d.date + 'T00:00:00+05:30').toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'Asia/Kolkata' });
   const mid = Math.floor((series.length - 1) / 2);
   const gridVals = [0, Math.ceil(max / 2), max];
-  return `<svg class="dash-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Leads and qualified leads per day">${gridVals.map((v) => `<line x1="${PL}" y1="${y(v)}" x2="${W - PR}" y2="${y(v)}" class="chart-grid"/><text x="${PL - 6}" y="${y(v) + 4}" class="chart-axis" text-anchor="end">${v}</text>`).join('')}<path d="${area}" class="chart-area"/><path d="${line('total')}" class="chart-line-all" fill="none"/><path d="${line('qualified')}" class="chart-line-qual" fill="none"/><text x="${x(0)}" y="${H - 6}" class="chart-axis">${esc(label(series[0]))}</text><text x="${x(mid)}" y="${H - 6}" class="chart-axis" text-anchor="middle">${esc(label(series[mid]))}</text><text x="${x(series.length - 1)}" y="${H - 6}" class="chart-axis" text-anchor="end">${esc(label(series[series.length - 1]))}</text></svg>`;
+  // Hit rect per day: half a day-step each side (whole width for a
+  // single-day series), full chart height — a finger-width target
+  // even when two days sit a few pixels apart.
+  const step = series.length <= 1 ? 0 : (W - PL - PR) / (series.length - 1);
+  const hit = series.map((d, i) => {
+    const x0 = series.length <= 1 ? PL : Math.max(PL, x(i) - step / 2);
+    const x1 = series.length <= 1 ? W - PR : Math.min(W - PR, x(i) + step / 2);
+    return `<rect class="chart-hit" data-day="${esc(d.date)}" x="${x0.toFixed(1)}" y="0" width="${Math.max(1, x1 - x0).toFixed(1)}" height="${H}" tabindex="0" role="button" aria-label="${esc(chartDayTip(d))} — tap to open those leads"/>`;
+  }).join('');
+  const dots = series.map((d, i) => `<circle cx="${x(i).toFixed(1)}" cy="${y(d.total).toFixed(1)}" r="3" class="chart-dot-all"/><circle cx="${x(i).toFixed(1)}" cy="${y(d.qualified).toFixed(1)}" r="3" class="chart-dot-qual"/>`).join('');
+  return `<svg class="dash-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Leads and qualified leads per day">${gridVals.map((v) => `<line x1="${PL}" y1="${y(v)}" x2="${W - PR}" y2="${y(v)}" class="chart-grid"/><text x="${PL - 6}" y="${y(v) + 4}" class="chart-axis" text-anchor="end">${v}</text>`).join('')}<path d="${area}" class="chart-area"/><path d="${line('total')}" class="chart-line-all" fill="none"/><path d="${line('qualified')}" class="chart-line-qual" fill="none"/>${dots}${hit}<text x="${x(0)}" y="${H - 6}" class="chart-axis">${esc(label(series[0]))}</text><text x="${x(mid)}" y="${H - 6}" class="chart-axis" text-anchor="middle">${esc(label(series[mid]))}</text><text x="${x(series.length - 1)}" y="${H - 6}" class="chart-axis" text-anchor="end">${esc(label(series[series.length - 1]))}</text></svg>`;
 }
 
 // --- Dashboard -------------------------------------------------------
@@ -1962,7 +1994,7 @@ async function renderDashboard(view) {
       <button class="action-card" data-action="hot"><span class="action-num">${k.hot}</span><span class="action-label">Hot leads</span><span class="action-hint">Tap to open those leads</span></button>
     </div>
     <div class="dash-grid">
-      <div class="card"><h2>Leads and qualified leads per day</h2><div class="chart-legend"><span class="legend-qual">— Qualified</span><span class="legend-all">— All leads</span></div>${dailyChartSvg(series)}</div>
+      <div class="card"><h2>Leads and qualified leads per day</h2><div class="chart-legend"><span class="legend-qual">— Qualified</span><span class="legend-all">— All leads</span></div><div class="chart-wrap">${dailyChartSvg(series)}<div class="chart-tip" hidden></div></div></div>
       <div class="card"><h2>Funnel</h2>${[
         ['Leads', f.total, '', 'all'],
         ['Qualified', f.qualified, f.qualifiedPct === null ? '' : `${f.qualifiedPct}% of leads`, 'qualified'],
@@ -2003,7 +2035,7 @@ async function renderDashboard(view) {
     <div class="card"><h2>Deal funnel</h2><p class="muted">Count-based conversion between consecutive deal stages. Deal values are not used — most are still ₹0.</p>${FUNNEL_CHAIN.map((stage, i) => {
       const n = (pipe.stages[stage] || []).length;
       const conv = i === 0 ? '' : ` · <span class="muted">from ${esc(FUNNEL_CHAIN[i - 1])}: ${stageConversion(n, (pipe.stages[FUNNEL_CHAIN[i - 1]] || []).length)}</span>`;
-      return `<div class="list-item">${esc(stage)} — <strong>${n}</strong>${conv}</div>`;
+      return `<div class="list-item row-link" data-deal-stage="${esc(stage)}">${esc(stage)} — <strong>${n}</strong>${conv}</div>`;
     }).join('')}</div>
     <div class="card"><h2>Hot leads — talk first</h2>${d.hotLeads.map((l) => leadRow(l)).join('') || '<p class="muted empty">No hot leads right now.</p>'}</div>
     <div class="grid-2">
@@ -2065,6 +2097,49 @@ async function renderDashboard(view) {
   // Leads view — same filters the KPI cards already use.
   view.querySelectorAll('[data-funnel-status]').forEach((el) => el.addEventListener('click', () => goToLeads('all', { status: el.dataset.funnelStatus })));
   view.querySelectorAll('[data-src]').forEach((el) => el.addEventListener('click', () => goToLeads('all', { source: el.dataset.src })));
+  // Batch 31: Deal funnel rows open the Leads view filtered to that
+  // deal stage (they looked clickable but had no handler).
+  view.querySelectorAll('[data-deal-stage]').forEach((el) => el.addEventListener('click', () => goToLeads('all', { dealStage: el.dataset.dealStage })));
+  // Batch 31: the per-day chart is interactive — hover shows a day's
+  // numbers in a tooltip; a mouse click (or a second touch tap of
+  // the same day) opens the Leads view filtered to leads created
+  // that day. The tooltip follows the pointer and stays inside the
+  // card.
+  const chartWrap = view.querySelector('.chart-wrap');
+  const chartTip = chartWrap && chartWrap.querySelector('.chart-tip');
+  let chartArmedDay = '';
+  const showChartTip = (dayKey, clientX, clientY) => {
+    if (!chartWrap || !chartTip) return;
+    const d = series.find((s) => s.date === dayKey);
+    if (!d) return;
+    chartTip.textContent = chartDayTip(d);
+    chartTip.hidden = false;
+    const r = chartWrap.getBoundingClientRect();
+    const tw = chartTip.offsetWidth || 180;
+    const th = chartTip.offsetHeight || 30;
+    let left = clientX - r.left - tw / 2;
+    left = Math.max(4, Math.min(left, r.width - tw - 4));
+    let top = clientY - r.top - th - 10;
+    if (top < 0) top = clientY - r.top + 14;
+    chartTip.style.left = `${left}px`;
+    chartTip.style.top = `${top}px`;
+  };
+  const hideChartTip = () => { if (chartTip) chartTip.hidden = true; };
+  if (chartWrap) {
+    chartWrap.querySelectorAll('.chart-hit').forEach((el) => {
+      el.addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse') showChartTip(el.dataset.day, e.clientX, e.clientY); });
+      el.addEventListener('pointerup', (e) => {
+        const res = chartDayTap(chartArmedDay, el.dataset.day, e.pointerType);
+        chartArmedDay = res.armedDay;
+        if (res.action === 'open') goToLeads('all', { date: el.dataset.day });
+        else showChartTip(el.dataset.day, e.clientX, e.clientY);
+      });
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); goToLeads('all', { date: el.dataset.day }); }
+      });
+    });
+    chartWrap.addEventListener('pointerleave', hideChartTip);
+  }
   // Hero KPI cards open the matching view, like the KPI cards below.
   const heroTarget = {
     total: () => goToLeads('all'),
@@ -2163,13 +2238,18 @@ function filteredLeads() {
   // Batch 17: the pending-edits queue — leads with local ERP edits
   // waiting to push to the sheet.
   else if (leadsView === 'pending-edits') list = list.filter((l) => l.pendingPush);
+  // Batch 31: dashboard-driven filters — a chart day (first-contact
+  // day, IST) and a deal-funnel stage. Applied on top of the view;
+  // never sent to the server (the Worker has no date/stage param).
+  if (leadsFilters.date) list = list.filter((l) => l.firstContactAt && istDayKey(new Date(l.firstContactAt).getTime()) === leadsFilters.date);
+  if (leadsFilters.dealStage) list = list.filter((l) => l.dealStage === leadsFilters.dealStage);
   return list;
 }
 
 // Jump to Leads with an exact filter — used by the clickable KPI cards.
 function goToLeads(view, filters) {
   leadsView = view;
-  leadsFilters = { search: '', status: '', aiStatus: '', source: '', need: '', ...(filters || {}) };
+  leadsFilters = { search: '', status: '', aiStatus: '', source: '', need: '', date: '', dealStage: '', ...(filters || {}) };
   location.hash = '#/leads';
 }
 
@@ -2977,11 +3057,18 @@ async function renderLeads(view) {
       <select id="f-source"><option value="">All sources</option>${selectOptions(SOURCES, leadsFilters.source)}</select>
       <select id="f-need"><option value="">All needs</option>${selectOptions(NEEDS, leadsFilters.need)}</select>
     </div>
+    ${(leadsFilters.date || leadsFilters.dealStage) ? `<div class="active-filters">${leadsFilters.date ? `<button class="filter-chip" data-clear-date>Created ${esc(chartDayLabel(leadsFilters.date))} ×</button>` : ''}${leadsFilters.dealStage ? `<button class="filter-chip" data-clear-stage>Stage: ${esc(leadsFilters.dealStage)} ×</button>` : ''}</div>` : ''}
     <div id="leads-body"></div>`;
   view.querySelectorAll('[data-view]').forEach((b) => b.addEventListener('click', () => { leadsView = b.dataset.view; renderLeads(); }));
   view.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', () => { leadsMode = b.dataset.mode; renderLeads(); }));
   const bindFilter = (id, key) => { const el = view.querySelector(id); el.addEventListener('change', () => { leadsFilters[key] = el.value; renderLeads(); }); };
   bindFilter('#f-status', 'status'); bindFilter('#f-ai', 'aiStatus'); bindFilter('#f-source', 'source'); bindFilter('#f-need', 'need');
+  // Batch 31: the dashboard-driven filters (chart day, deal stage)
+  // show as chips so the list never looks filtered for no reason.
+  const clearDateBtn = view.querySelector('[data-clear-date]');
+  if (clearDateBtn) clearDateBtn.addEventListener('click', () => { leadsFilters.date = ''; renderLeads(); });
+  const clearStageBtn = view.querySelector('[data-clear-stage]');
+  if (clearStageBtn) clearStageBtn.addEventListener('click', () => { leadsFilters.dealStage = ''; renderLeads(); });
   const body = view.querySelector('#leads-body');
   if (leadsMode === 'table') {
     body.innerHTML = `<div class="card"><table>
@@ -3323,7 +3410,7 @@ async function openLead(id, opts = {}) {
 // brief + talk track and ends with the same ask: book a discovery call.
 // A lead appears in exactly one group (highest priority first).
 async function renderBriefing(view) {
-  leadsFilters = { search: '', status: '', aiStatus: '', source: '', need: '' };
+  leadsFilters = { search: '', status: '', aiStatus: '', source: '', need: '', date: '', dealStage: '' };
   const leads = await loadLeads();
   const groups = [
     ['Hot — talk first', leads.filter((l) => l.score >= 80)],

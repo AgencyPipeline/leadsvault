@@ -338,6 +338,16 @@ html[data-theme="dark"] .kpi-pipeline .kpi-num { color: #8fb0ff; }
 .chart-area { fill: var(--accent-soft); opacity: .7; }
 .chart-line-all { stroke: var(--chart-all); stroke-width: 1.5; }
 .chart-line-qual { stroke: var(--chart-qual); stroke-width: 2; }
+/* Batch 31: the per-day chart is interactive — a tooltip per day,
+   a tap target per day, and dots on both lines. */
+.chart-wrap { position: relative; }
+.chart-tip { position: absolute; z-index: 5; pointer-events: none; background: var(--card); color: var(--ink); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 6px 10px; font-size: 13px; line-height: 1.35; box-shadow: 0 8px 24px rgba(10,31,68,.18); white-space: nowrap; }
+.chart-hit { fill: transparent; cursor: pointer; touch-action: manipulation; }
+.chart-hit:hover, .chart-hit:focus { fill: var(--accent-soft); outline: none; }
+.chart-dot-all { fill: var(--chart-all); }
+.chart-dot-qual { fill: var(--chart-qual); }
+.active-filters { display: flex; gap: var(--space-2); flex-wrap: wrap; margin-bottom: var(--space-3); }
+.filter-chip { background: var(--accent-soft); color: var(--ink); border: 1px solid var(--line); border-radius: 999px; padding: 6px 12px; font-size: 13px; cursor: pointer; }
 .funnel-step { margin-bottom: var(--space-3); }
 .funnel-step:last-child { margin-bottom: 0; }
 .funnel-row { display: flex; justify-content: space-between; font-size: 14px; margin-bottom: 4px; }
