@@ -515,6 +515,15 @@ html[data-theme="dark"] #btn-sync.sync-stale { background: #2a2113; border-color
 /* To-do (batch 24, v32) — follow-ups + team tasks, in place, no refresh.
    Rows wrap on narrow screens; the action buttons keep the app's 40px
    standard (the meeting rows' 44px pills are reused for Call/WhatsApp). */
+/* To-do board (batch 25, v33) — the full #/todo view is a Kanban
+   board by task type. Cards reuse .kanban-card; only the inner
+   layout is board-specific. The due-date pill reuses .pill.red /
+   .pill.warm, so overdue and due-today read the same in both themes. */
+.todo-card .todo-card-main { display: flex; flex-direction: column; gap: 2px; margin-bottom: 8px; }
+.todo-card .todo-when { margin-bottom: 8px; }
+.todo-card .todo-actions { margin-top: 2px; }
+.todo-card .todo-actions .btn-call, .todo-card .todo-actions .btn-wa, .todo-card .todo-actions .btn-secondary { flex: 1 1 auto; }
+.kanban-col .empty { font-size: 13px; margin: 4px; }
 .todo-panel { margin-top: 22px; }
 .todo-section { margin-bottom: 22px; }
 .todo-section h2 { margin: 0 0 8px; font-size: 17px; }

@@ -818,6 +818,94 @@ function matchLeadForMeeting(name, leads) {
   return firsts.length === 1 ? firsts[0] : null;
 }
 
+// --- Batch 25: phone from the event description -----------------------
+// Cal.com booking descriptions carry a labeled field — "Whatsapp
+// Number: +919912526055" (value same line or next line). The ERP
+// never read it, so meets with no lead record (S V Mounika) or a
+// different booking name (daksh — Damah's number +916284500902)
+// showed no Call / WhatsApp buttons. The Worker does the same parse
+// in mapEvent and sends it as ev.phone; the frontend falls back to
+// parsing the description itself when the field is absent (the live
+// Worker v1.0.10 sends no phone). Both parsers share these rules,
+// tested against the same fixtures: labeled field first, then any
+// valid Indian mobile in the text; junk ("rrf", "vghv"), short
+// numbers, dates, emails and URLs never count.
+function digitsOf(s) { return String(s || '').replace(/\D/g, ''); }
+
+// Pure: a raw candidate → canonical '+91XXXXXXXXXX', or ''. A 12-digit
+// number starting 91 drops the prefix; an 11-digit number starting 0
+// drops the 0; a bare 10-digit number must start 6–9. Anything else
+// (short numbers, landline-looking, too long) is not a mobile.
+function normalizeIndianMobile(raw) {
+  const d = digitsOf(raw);
+  if (!d) return '';
+  let ten = '';
+  if (d.length === 12 && d.startsWith('91')) ten = d.slice(2);
+  else if (d.length === 11 && d.startsWith('0')) ten = d.slice(1);
+  else if (d.length === 10) ten = d;
+  else return '';
+  if (!/^[6-9]/.test(ten)) return '';
+  return '+91' + ten;
+}
+
+// Pure: the phone in a calendar event description, or ''.
+function parsePhoneFromDescription(desc) {
+  const text = String(desc || '');
+  if (!text) return '';
+  // 1. Labeled Cal.com field — value same line or next line.
+  const labelIdx = text.search(/whats?app\s*number/i);
+  if (labelIdx >= 0) {
+    const after = text.slice(labelIdx).replace(/^whats?app\s*number\s*:?/i, '').replace(/^[\s:–-]+/, '');
+    const m = after.match(/^\+?[\d][\d\s\-]{7,15}/);
+    if (m) {
+      const n = normalizeIndianMobile(m[0]);
+      if (n) return n;
+    }
+    // Labeled value was junk ("rrf") — fall through to the scan.
+  }
+  // 2. Generic scan: first valid Indian mobile anywhere in the text.
+  // The lookarounds keep a 10-digit run from matching inside a
+  // longer digit string (a date, a Meet code, a booking URL).
+  const re = /(?:^|[^\d])(\+?91[\s\-]*)?([6-9]\d{4}[\s\-]?\d{5})(?!\d)/g;
+  let m;
+  while ((m = re.exec(text))) {
+    const n = normalizeIndianMobile((m[1] || '') + m[2]);
+    if (n) return n;
+  }
+  return '';
+}
+
+// The phone for a meeting: the Worker's mapEvent phone when present
+// (v1.0.12+), else parsed from the description here. Validated the
+// same way either way — a junk ev.phone never becomes a button.
+function meetingDescPhone(ev) {
+  const fromWorker = normalizeIndianMobile(ev && ev.phone);
+  if (fromWorker) return fromWorker;
+  return parsePhoneFromDescription(ev && ev.description);
+}
+
+// Pure: match a lead by phone number (digits only), or null.
+function matchLeadForMeetingByNumber(phone, leads) {
+  const digits = digitsOf(phone);
+  if (!digits) return null;
+  return (leads || []).find((l) => digitsOf(l.whatsappNumber) === digits) || null;
+}
+
+// Pure: resolve a meeting to a lead AND a phone. Name first
+// (unchanged behaviour); then the phone parsed from the description
+// matched against lead numbers (daksh → Damah); then the parsed
+// phone on its own (Mounika — no lead record, but the row still gets
+// working buttons). Returns { lead, phone }.
+function resolveMeetingContact(ev, leads) {
+  const leadByName = matchLeadForMeeting(meetingPersonName(ev.summary), leads);
+  const descPhone = meetingDescPhone(ev);
+  if (leadByName) return { lead: leadByName, phone: leadByName.whatsappNumber || descPhone };
+  if (!descPhone) return { lead: null, phone: '' };
+  const leadByNumber = matchLeadForMeetingByNumber(descPhone, leads);
+  if (leadByNumber) return { lead: leadByNumber, phone: leadByNumber.whatsappNumber || descPhone };
+  return { lead: null, phone: descPhone };
+}
+
 // Pure: wa.me link for a number — same +91 rule as telHref.
 function waHref(number) {
   const digits = String(number || '').replace(/\D/g, '');
@@ -854,8 +942,10 @@ function upcomingMeetingsHtml(meetings, leads, nowMs, opts = {}) {
   }
   const rows = meetings.items.map((e, i) => {
     const name = meetingPersonName(e.summary);
-    const lead = matchLeadForMeeting(name, leads);
-    const phone = lead ? lead.whatsappNumber || '' : '';
+    // Batch 25: the phone comes from the matched lead OR from the
+    // event description (Mounika: no lead record; daksh: number
+    // matches Damah). A row with a phone always gets Call/WhatsApp.
+    const { lead, phone } = resolveMeetingContact(e, leads);
     const bits = [];
     if (lead) {
       if (lead.business) bits.push(lead.business);
@@ -946,6 +1036,14 @@ function meetInfoHtml(ev, nowMs, lead) {
   const attendees = [...new Set((ev.attendees || []).filter((a) => a && !String(a).toLowerCase().endsWith('@group.calendar.google.com')))];
   const cal = ev.calendarName || (ev.calendarId === 'primary' ? 'Primary' : '');
   const desc = String(ev.description || '').trim();
+  // Batch 25: the phone parsed from the description (Mounika's row
+  // has no lead record, so the panel is where the team sees it).
+  const descPhone = meetingDescPhone(ev);
+  const showPhone = descPhone && (!lead || digitsOf(lead.whatsappNumber) !== digitsOf(descPhone));
+  // Batch 25: when the row matched a lead, name it — the booking name
+  // is not always the lead's name (daksh's booking is Damah's number),
+  // and without this line the team cannot see the match.
+  const matchedLeadLine = lead ? `<p class="muted">Matched lead: <strong>${esc(lead.fullName || lead.whatsappNumber || '')}</strong>${lead.whatsappNumber ? ` · ${esc(lead.whatsappNumber)}` : ''}</p>` : '';
   const noteLinks = [];
   for (const a of (ev.attachments || [])) {
     if (a && a.fileUrl) noteLinks.push({ label: a.title || 'Meeting notes', url: a.fileUrl });
@@ -954,10 +1052,13 @@ function meetInfoHtml(ev, nowMs, lead) {
   return `<p><strong>${esc(name || ev.summary || '(No title)')}</strong></p>
     <p class="muted">${esc(when)}</p>
     ${cal ? `<p class="muted">Calendar: ${esc(cal)}</p>` : ''}
+    ${matchedLeadLine}
+    ${showPhone ? `<p>WhatsApp number: <strong>${esc(descPhone)}</strong></p>` : ''}
     ${desc ? `<div class="event-desc">${formatEventDescription(ev.description)}</div>` : ''}
     ${attendees.length ? `<h3 class="event-h">Attendees</h3><p>${attendees.map((a) => esc(a)).join('<br>')}</p>` : ''}
     ${noteLinks.length ? `<h3 class="event-h">Meeting notes</h3>${noteLinks.map((n) => `<p><a href="${esc(n.url)}" target="_blank" rel="noopener">${esc(n.label)}</a></p>`).join('')}` : ''}
     <div class="modal-actions">
+      ${descPhone ? `<button type="button" class="btn-call" id="meet-info-call">Call</button><a class="btn-wa" href="${esc(waHref(descPhone))}" target="_blank" rel="noopener">WhatsApp</a>` : ''}
       ${ev.hangoutLink ? `<a class="btn-primary" href="${esc(ev.hangoutLink)}" target="_blank" rel="noopener">Join Meet</a>` : ''}
       ${ev.htmlLink ? `<a class="btn-secondary" href="${esc(ev.htmlLink)}" target="_blank" rel="noopener">Open in Google Calendar</a>` : ''}
     </div>`;
@@ -968,6 +1069,13 @@ function openMeetInfo(ev, nowMs, lead) {
   document.getElementById('event-modal-title').textContent = meetingPersonName(ev.summary) || ev.summary || '(No title)';
   document.getElementById('event-modal-body').innerHTML = meetInfoHtml(ev, nowMs, lead);
   document.getElementById('event-modal').hidden = false;
+  // Batch 25: the panel's Call button dials the parsed number through
+  // the same confirm as every other Call button.
+  const callBtn = document.getElementById('meet-info-call');
+  if (callBtn) callBtn.addEventListener('click', () => {
+    const phone = meetingDescPhone(ev);
+    if (phone) confirmAndCall({ fullName: meetingPersonName(ev.summary), whatsappNumber: phone });
+  });
 }
 
 // Wire one meetings section's buttons. `prefix` is '' for upcoming
@@ -981,14 +1089,22 @@ function bindMeetingButtons(view, meetings, leads, nowMs, prefix = '') {
   view.querySelectorAll(`[data-${p}meet-lead]`).forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset[key('meetLead')]))));
   view.querySelectorAll(`[data-${p}meet-call]`).forEach((btn) => btn.addEventListener('click', (ev) => {
     ev.stopPropagation();
-    const lead = matchLeadForMeeting(meetingPersonName(meetings.items[Number(btn.dataset[key('meetCall')])]?.summary), leads);
+    const item = meetings.items[Number(btn.dataset[key('meetCall')])];
+    if (!item) return;
+    // Batch 25: the call target is the resolved contact — a matched
+    // lead, or the number parsed from the description (Mounika).
+    // confirmAndCall takes any { fullName, whatsappNumber }.
+    const { lead, phone } = resolveMeetingContact(item, leads);
     if (lead) confirmAndCall(lead);
+    else if (phone) confirmAndCall({ fullName: meetingPersonName(item.summary), whatsappNumber: phone });
   }));
   view.querySelectorAll(`[data-${p}meet-info]`).forEach((btn) => btn.addEventListener('click', (ev) => {
     ev.stopPropagation();
     const item = meetings.items[Number(btn.dataset[key('meetInfo')])];
     if (!item) return;
-    const lead = matchLeadForMeeting(meetingPersonName(item.summary), leads);
+    // Batch 25: number matching resolves daksh to Damah, so View info
+    // opens the lead detail instead of the bare meeting panel.
+    const { lead } = resolveMeetingContact(item, leads);
     if (lead) openLead(lead.id);
     else openMeetInfo(item, nowMs);
   }));
@@ -1501,12 +1617,15 @@ function bindKanbanTouch(card, kanbanEl, opts) {
     active = false;
     kanbanNoteDragged();
     if (commit && target && target !== fromStage()) {
-      moveKanbanCard(leadId, opts.field, target, opts.rerender, opts.toastMsg, kanbanEl);
+      if (opts.onMove) opts.onMove(leadId, target, fromStage(), kanbanEl);
+      else moveKanbanCard(leadId, opts.field, target, opts.rerender, opts.toastMsg, kanbanEl);
     }
   }
 
   card.addEventListener('touchstart', (e) => {
-    if (e.target.closest('select')) return;
+    // Batch 25: same guard as dragstart — a hold starting on a
+    // button / link / input is a tap on that control, not a drag.
+    if (e.target.closest('select,button,a,input')) return;
     if (e.touches.length !== 1) return;
     const t = e.touches[0];
     startX = t.clientX; startY = t.clientY;
@@ -1541,8 +1660,16 @@ function bindKanbanTouch(card, kanbanEl, opts) {
 }
 
 function enableKanban(kanbanEl, opts) {
-  // opts: { field: 'leadStatus' | 'dealStage', rerender: () => void, toastMsg: string }
+  // opts: { field: 'leadStatus' | 'dealStage', rerender: () => void, toastMsg: string,
+  //         onMove?: (leadId, targetStage, fromStage, kanbanEl) => void }
+  // onMove replaces the default single-field PATCH (the To-do board
+  // PATCHes different fields per column — see moveTodoCard). Without
+  // it the board behaves exactly as the Leads / Pipeline kanbans.
   if (!kanbanEl) return;
+  const doMove = (leadId, target, from) => {
+    if (opts.onMove) opts.onMove(leadId, target, from, kanbanEl);
+    else moveKanbanCard(leadId, opts.field, target, opts.rerender, opts.toastMsg, kanbanEl);
+  };
   bindKanbanNav(kanbanEl);
   const cols = [...kanbanEl.querySelectorAll('.kanban-col')];
   const cards = [...kanbanEl.querySelectorAll('.kanban-card')];
@@ -1553,7 +1680,9 @@ function enableKanban(kanbanEl, opts) {
   cards.forEach((card) => {
     card.setAttribute('draggable', 'true');
     card.addEventListener('dragstart', (e) => {
-      if (e.target.closest('select')) { e.preventDefault(); return; }
+      // Batch 25: buttons / links / inputs inside a card are tapped,
+      // never dragged — the To-do cards carry Call / WhatsApp buttons.
+      if (e.target.closest('select,button,a,input')) { e.preventDefault(); return; }
       dragLeadId = Number(card.dataset.lead);
       const col = card.closest('.kanban-col');
       dragFromStage = col ? col.dataset.stage : null;
@@ -1587,7 +1716,7 @@ function enableKanban(kanbanEl, opts) {
       const target = col.dataset.stage;
       if (dragLeadId == null || target === dragFromStage) return;
       kanbanNoteDragged();
-      moveKanbanCard(dragLeadId, opts.field, target, opts.rerender, opts.toastMsg, kanbanEl);
+      doMove(dragLeadId, target, dragFromStage);
     });
   });
 }
@@ -1614,6 +1743,14 @@ let tasksCache = [];
 let tasksLoaded = false;
 let tasksUnavailable = false;
 
+// Batch 25: leads marked done on the To-do board this session.
+// Done is session state, not a lead field — a lead has no "done"
+// flag, done just means its follow-up was cleared. The set is what
+// puts a card in the Done column; any action that gives the lead a
+// fresh follow-up (snooze, a board drag out of Done, the lead-detail
+// save) removes it again, so a revived card never sticks in Done.
+const todoDoneIds = new Set();
+
 // Pure: group follow-up leads into Overdue / Today / Upcoming.
 // todayStr is YYYY-MM-DD in IST. A lead with an action but no date
 // lands in Upcoming (shown as "No date").
@@ -1639,6 +1776,7 @@ function followUpsFor(leads, todayStr) {
 // 00:00 and 05:29 IST it would land on the previous day.
 function todayIstStr() { return istParts(new Date()).date; }
 function tomorrowIstStr() { return istParts(new Date(Date.now() + 24 * 60 * 60 * 1000)).date; }
+function yesterdayIstStr() { return istParts(new Date(Date.now() - 24 * 60 * 60 * 1000)).date; }
 
 async function loadTasks() {
   if (tasksLoaded) return tasksCache;
@@ -1718,6 +1856,199 @@ function todoTasksHtml() {
     ${done.length ? `<h3>Done (${done.length})</h3><div class="todo-list">${done.map(todoTaskRow).join('')}</div>` : ''}`;
 }
 
+// --- Batch 25: To-do board (task types, not dates) --------------------
+// The full #/todo view is a Kanban board organised by the TASK the
+// team has to do — not by due date. Columns are the ERP's real
+// workflow stages, never invented values: lead statuses (Follow-up,
+// Qualified), deal stages (Proposal), AI statuses (Waiting on
+// partner, Call booked, Fee discussed). Every card still shows its
+// due date with an overdue / due-today highlight, so urgency is
+// visible inside every column instead of being the columns.
+// "Needs human reply" is deliberately NOT a column: it is a triage
+// flag the AI sets, not a task type the team works through — those
+// leads appear in Follow-ups once the team sets a follow-up on them,
+// and the Leads view already has a Needs-human-reply filter.
+// Discovery call / Negotiation are likewise not columns: they are
+// pipeline stages, already visible on the Pipeline kanban — a lead
+// in those stages appears here when it has a follow-up, a proposal,
+// a pending wait, a booked call or a fee decision outstanding.
+// Team tasks will join the board later as their own lane (cards with
+// data-task); the board container carries data-todo-board for that,
+// but no team-task cards are built here.
+const TODO_BOARD_COLS = [
+  { stage: 'follow-ups', title: 'Follow-ups' },
+  { stage: 'proposal', title: 'Proposal sent' },
+  { stage: 'pending', title: 'Pending' },
+  { stage: 'call-booked', title: 'Call booked' },
+  { stage: 'fee-discussed', title: 'Fee discussed' },
+  { stage: 'done', title: 'Done' },
+];
+
+// Pure: which board column a lead belongs in. Precedence is the task
+// type, most specific first: Done (marked done this session) >
+// Waiting on partner > Call booked > Fee discussed > an outstanding
+// follow-up / action > Proposal sent with nothing else outstanding.
+// A proposal with a follow-up due sits in Follow-ups (the chase is
+// the task); once the follow-up is done it falls back to Proposal
+// sent (waiting on the decision). A lead in none of these has no
+// outstanding task and is not on the board.
+function todoBoardColumn(lead, doneIds) {
+  if (!lead) return '';
+  if (doneIds && doneIds.has(lead.id)) return 'done';
+  if (lead.aiStatus === 'Waiting on partner') return 'pending';
+  if (lead.aiStatus === 'Call booked') return 'call-booked';
+  if (lead.aiStatus === 'Fee discussed') return 'fee-discussed';
+  if (String(lead.nextFollowUp || '').slice(0, 10) || String(lead.nextAction || '') || lead.leadStatus === 'Follow-up') return 'follow-ups';
+  if (lead.dealStage === 'Proposal') return 'proposal';
+  return '';
+}
+
+// Pure: the PATCH body a board drag performs. Each move must land
+// the card in the target column under todoBoardColumn — so a move
+// that would leave a higher-precedence signal in place clears it:
+// into Proposal sent completes the follow-up (clears date + action
+// and marks the lead Qualified — a proposal only goes to a qualified
+// lead) and clears a Waiting / Call booked / Fee discussed AI status
+// back to "AI responding"; into Follow-ups does the same AI-status
+// reset (the chase replaces the wait) and sets a follow-up for today
+// when none is set. Into Pending / Call booked / Fee discussed only
+// sets the AI status — it outranks the follow-up and the proposal,
+// so nothing else needs clearing. Into Done clears date + action,
+// exactly as Mark done always did. Returns null for no move.
+function todoDropPatch(target, lead) {
+  if (!target || !lead) return null;
+  const waitingAi = ['Waiting on partner', 'Call booked', 'Fee discussed'].includes(lead.aiStatus);
+  switch (target) {
+    case 'done': return { nextFollowUp: '', nextAction: '' };
+    case 'proposal': {
+      const patch = { dealStage: 'Proposal', leadStatus: 'Qualified', nextFollowUp: '', nextAction: '' };
+      if (waitingAi) patch.aiStatus = 'AI responding';
+      return patch;
+    }
+    case 'pending': return { aiStatus: 'Waiting on partner' };
+    case 'call-booked': return { aiStatus: 'Call booked' };
+    case 'fee-discussed': return { aiStatus: 'Fee discussed' };
+    case 'follow-ups': {
+      const patch = { leadStatus: 'Follow-up' };
+      if (!String(lead.nextFollowUp || '').slice(0, 10)) patch.nextFollowUp = todayIstStr();
+      if (waitingAi) patch.aiStatus = 'AI responding';
+      return patch;
+    }
+    default: return null;
+  }
+}
+
+// Pure: the due-date line on a board card. Overdue and due-today get
+// a highlight pill; a future date shows as-is; no date is muted.
+function todoCardWhen(lead, todayStr) {
+  const d = String(lead.nextFollowUp || '').slice(0, 10);
+  if (!d) return { text: 'No date', cls: '' };
+  if (d < todayStr) return { text: `Overdue · ${d}`, cls: 'pill red' };
+  if (d === todayStr) return { text: 'Due today', cls: 'pill warm' };
+  return { text: d, cls: '' };
+}
+
+function todoBoardCard(l) {
+  const wa = waHref(l.whatsappNumber);
+  const when = todoCardWhen(l, todayIstStr());
+  return `<div class="kanban-card todo-card" data-lead="${l.id}">
+    <div class="todo-card-main"><strong>${esc(l.fullName || l.whatsappNumber || 'Unnamed')}</strong>
+      <span class="muted">${esc(l.whatsappNumber || '')}</span>
+      ${l.nextAction ? `<span class="muted">· ${esc(l.nextAction)}</span>` : ''}</div>
+    <div class="todo-when">${when.cls ? `<span class="${when.cls}">${esc(when.text)}</span>` : `<span class="muted">${esc(when.text)}</span>`}</div>
+    <div class="todo-actions">
+      <button class="btn-call" data-todo-call="${l.id}">Call</button>
+      ${wa ? `<a class="btn-wa" href="${wa}" target="_blank" rel="noopener">WhatsApp</a>` : ''}
+      <button class="btn-secondary" data-todo-snooze="${l.id}">Snooze to tomorrow</button>
+      <button class="btn-secondary" data-todo-done="${l.id}">Mark done</button>
+    </div>
+  </div>`;
+}
+
+// Pure HTML for the board: all six columns always render (an empty
+// column is a workflow stage with nothing in it, not a missing
+// column). Cards sort most urgent first inside a column — overdue,
+// then today, then dated, then undated, then by name.
+function todoBoardHtml() {
+  const groups = {};
+  for (const c of TODO_BOARD_COLS) groups[c.stage] = [];
+  for (const l of leadsCache) {
+    const col = todoBoardColumn(l, todoDoneIds);
+    if (col) groups[col].push(l);
+  }
+  const byUrgency = (a, b) => {
+    const da = String(a.nextFollowUp || '').slice(0, 10) || '9999-99-99';
+    const db = String(b.nextFollowUp || '').slice(0, 10) || '9999-99-99';
+    return da.localeCompare(db) || String(a.fullName || '').localeCompare(String(b.fullName || ''));
+  };
+  for (const c of TODO_BOARD_COLS) groups[c.stage].sort(byUrgency);
+  return `<div class="kanban-wrap"><div class="kanban-nav-row">
+      <span class="muted">Drag a card to another column to move it · on mobile, press and hold a card to drag</span>
+      <span class="kanban-nav-btns">
+        <button class="kanban-nav" data-kanban-scroll="-1" aria-label="Scroll columns left">‹</button>
+        <button class="kanban-nav" data-kanban-scroll="1" aria-label="Scroll columns right">›</button>
+      </span>
+    </div>
+    <div class="kanban" data-todo-board>${TODO_BOARD_COLS.map((c) => `
+      <div class="kanban-col" data-stage="${c.stage}"><h3>${c.title} (${groups[c.stage].length})</h3>
+      ${groups[c.stage].length ? groups[c.stage].map(todoBoardCard).join('') : '<p class="muted empty">Nothing here.</p>'}</div>`).join('')}</div></div>`;
+}
+
+// Render the board into a container and wire it: the same row
+// actions as the list (bindTodoActions), card click opens the lead
+// (clicks on buttons / links / inputs never do — they are taps on
+// those controls), and the shared kanban drag with the board's own
+// move handler. No reload, no route change, ever.
+function renderTodoBoardInto(el) {
+  if (!el) return;
+  el.innerHTML = `${todoBoardHtml()}<section class="todo-section">${todoTasksHtml()}</section>`;
+  bindTodoActions(el);
+  el.querySelectorAll('.todo-card').forEach((card) => card.addEventListener('click', (e) => {
+    if (e.target.closest('button,a,input,select')) return;
+    openLead(Number(card.dataset.lead));
+  }));
+  enableKanban(el.querySelector('.kanban'), {
+    onMove: (leadId, target, from, kanbanEl) => moveTodoCard(leadId, target, from, kanbanEl),
+    rerender: () => rerenderTodoRoots(),
+    toastMsg: 'Follow-up updated.',
+  });
+}
+
+// Move a board card between columns: optimistic in-place DOM move
+// (shared moveKanbanCardDom — card + column counts move at once),
+// then the PATCH from todoDropPatch, then a re-render from the
+// cache. On a failed save the cache and the DOM roll back and the
+// error is toasted. The Done set moves with the card: into Done adds
+// it, out of Done removes it (a fresh follow-up revives the card).
+// A Pre-qualifier dragging here gets the server's 403 (they may only
+// set leadStatus/reason) and the card rolls back, same as the Leads
+// kanban. Nothing here touches the route or reloads the page.
+async function moveTodoCard(leadId, targetStage, fromStage, kanbanEl) {
+  const lead = leadsCache.find((l) => l.id === leadId);
+  if (!lead || targetStage === fromStage) return;
+  const patch = todoDropPatch(targetStage, lead);
+  if (!patch) return;
+  kanbanNoteDragged();
+  const prev = { nextFollowUp: lead.nextFollowUp, nextAction: lead.nextAction, leadStatus: lead.leadStatus, aiStatus: lead.aiStatus, dealStage: lead.dealStage };
+  const wasDone = todoDoneIds.has(leadId);
+  Object.assign(lead, patch);
+  if (targetStage === 'done') todoDoneIds.add(leadId);
+  else todoDoneIds.delete(leadId);
+  moveKanbanCardDom(kanbanEl, leadId, targetStage);
+  try {
+    const d = await api(`/api/leads/${leadId}`, 'PATCH', patch);
+    if (d && d.lead) Object.assign(lead, d.lead);
+    toast(targetStage === 'done' ? 'Marked done.' : 'Follow-up updated.');
+  } catch (e) {
+    Object.assign(lead, prev);
+    if (wasDone) todoDoneIds.add(leadId); else todoDoneIds.delete(leadId);
+    moveKanbanCardDom(kanbanEl, leadId, fromStage);
+    toast(e.message);
+  }
+  rerenderTodoRoots();
+  kanbanNoteSettled();
+}
+
 // Render the whole To-do (both sections) into any container — the
 // full To-do view and the panel on the Kanban board share this one
 // function, so an action in either place updates the same way. Re-
@@ -1725,8 +2056,11 @@ function todoTasksHtml() {
 // the rest of the page are never touched.
 function renderTodoInto(el, opts) {
   if (!el) return;
+  // Batch 25: the full view is the board; only the compact panel
+  // under the Leads kanban stays a list.
+  if (!opts || !opts.panel) { renderTodoBoardInto(el); return; }
   el.innerHTML = `
-    ${opts && opts.panel ? '<div class="page-head"><h2>To-do</h2><p class="sub"><a href="#/todo">Open full to-do</a></p></div>' : ''}
+    <div class="page-head"><h2>To-do</h2><p class="sub"><a href="#/todo">Open full to-do</a></p></div>
     <section class="todo-section">${todoFollowUpsHtml()}</section>
     <section class="todo-section">${todoTasksHtml()}</section>`;
   bindTodoActions(el);
@@ -1777,12 +2111,15 @@ async function todoMarkDone(leadId) {
     const d = await api(`/api/leads/${leadId}`, 'PATCH', { nextFollowUp: '', nextAction: '' });
     if (d && d.lead) Object.assign(lead, d.lead);
     else { lead.nextFollowUp = ''; lead.nextAction = ''; lead.pendingPush = 1; }
+    // Batch 25: the card moves into the board's Done column.
+    todoDoneIds.add(leadId);
     rerenderTodoRoots();
   } catch (e) { toast(e.message); }
 }
 
 // Snooze: same action, tomorrow (IST). The lead stays in the list,
-// now under Tomorrow / Upcoming.
+// now under Tomorrow / Upcoming. A snoozed lead is live work again,
+// so it leaves the board's Done column when it was there.
 async function todoSnooze(leadId) {
   const lead = leadsCache.find((l) => l.id === leadId);
   if (!lead) return;
@@ -1791,6 +2128,7 @@ async function todoSnooze(leadId) {
     const d = await api(`/api/leads/${leadId}`, 'PATCH', { nextFollowUp: tomorrow });
     if (d && d.lead) Object.assign(lead, d.lead);
     else { lead.nextFollowUp = tomorrow; lead.pendingPush = 1; }
+    todoDoneIds.delete(leadId);
     rerenderTodoRoots();
   } catch (e) { toast(e.message); }
 }
@@ -1837,7 +2175,7 @@ async function renderTodo(view) {
   await loadLeads();
   await loadTasks();
   view.innerHTML = `<div class="page-head"><h1>To-do</h1>
-    <p class="sub">Follow-ups and day-to-day tasks.</p></div>
+    <p class="sub">Follow-ups, proposals, pending and calls — drag a card to move it.</p></div>
     <div data-todo-root></div>`;
   renderTodoInto(view.querySelector('[data-todo-root]'));
 }
@@ -2029,6 +2367,9 @@ async function openLead(id) {
           lastAiMessage: $('#lm-msg').value, notes: $('#lm-notes').value,
         };
       await api(`/api/leads/${id}`, 'PATCH', patch);
+      // Batch 25: a follow-up set here revives the lead out of the
+      // To-do board's Done column (it is live work again).
+      if (patch.nextFollowUp || patch.nextAction) todoDoneIds.delete(id);
       toast('Lead saved.');
       $('#lead-modal').hidden = true;
       route();
