@@ -269,6 +269,30 @@ function confirmDialog({ title, message, okLabel }) {
   });
 }
 
+// --- Stale-sync highlight (Batch 15) ---------------------------------
+// The ERP only updates when someone clicks Sync, so a stale last-sync
+// must be impossible to miss: the Sync button pulses amber and a short
+// note appears next to it. Highlight only — nothing here ever triggers
+// a sync on its own.
+const SYNC_STALE_MS = 15 * 60 * 1000; // 15 minutes
+function isSyncStale(lastSyncAt, nowMs = Date.now()) {
+  if (!lastSyncAt) return true;
+  const t = new Date(lastSyncAt).getTime();
+  if (isNaN(t)) return true;
+  return nowMs - t > SYNC_STALE_MS;
+}
+function applySyncStale(lastSyncAt, nowMs = Date.now()) {
+  const btn = $('#btn-sync');
+  const note = $('#sync-stale-note');
+  if (!btn || !note) return;
+  // Roles that cannot sync never see the button (showApp hides it) —
+  // never highlight something they cannot act on.
+  const stale = isManagerOrAbove() && isSyncStale(lastSyncAt, nowMs);
+  btn.classList.toggle('sync-stale', stale);
+  note.hidden = !stale;
+  if (stale) note.textContent = lastSyncAt ? `Sync needed — last sync ${fmtDate(lastSyncAt)}` : 'Sync needed — never synced';
+}
+
 async function route() {
   if (!viewer()) { showLogin(); return; }
   const r = currentRoute();
@@ -592,6 +616,10 @@ async function renderDashboard(view) {
   // Lead rows on the dashboard open the lead — previously these looked
   // clickable (row-link) but had no handler at all.
   view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
+  // Batch 15: the Dashboard is where staleness is known (d.sync came
+  // from /api/dashboard) — highlight the topbar Sync button here so a
+  // stale ERP is obvious the moment the Dashboard loads.
+  applySyncStale(d.sync && d.sync.lastSyncAt, nowMs);
 }
 
 function leadRow(l) {

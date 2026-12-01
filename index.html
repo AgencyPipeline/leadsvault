@@ -7,7 +7,7 @@
 <!-- Pre-paint theme: set data-theme before the CSS loads so the page
      never flashes the wrong theme. Default is light. -->
 <script>try{var __lvTheme=localStorage.getItem('lv_theme');if(__lvTheme==='dark')document.documentElement.setAttribute('data-theme','dark');}catch(e){}</script>
-<link rel="stylesheet" href="styles.css?v=19">
+<link rel="stylesheet" href="styles.css?v=20">
 </head>
 <body>
 <div id="app">
@@ -60,6 +60,7 @@
         <button id="btn-menu" class="btn-icon" aria-label="Open menu">☰</button>
         <input id="global-search" type="search" placeholder="Search leads by name, number or business…">
         <button id="btn-sync" class="btn-secondary" title="Pull the latest leads from the Google Sheet">Sync sheet</button>
+        <span id="sync-stale-note" class="sync-stale-note" hidden></span>
         <button id="btn-add-lead" class="btn-primary">+ Add lead</button>
         <button id="btn-theme" class="btn-secondary js-theme-toggle" title="Switch between light and dark theme">☾ Dark</button>
       </header>
@@ -124,6 +125,6 @@
 <div id="toast" class="toast" hidden></div>
 
 <script src="config.js?v=13"></script>
-<script src="app.js?v=19"></script>
+<script src="app.js?v=20"></script>
 </body>
 </html>

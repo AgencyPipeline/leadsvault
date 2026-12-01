@@ -372,3 +372,13 @@ button { touch-action: manipulation; }
 @media (min-width: 481px) and (max-width: 820px) {
   .view-tabs { touch-action: pan-x; overscroll-behavior-x: contain; }
 }
+
+/* --- Batch 15 (v20): stale-sync highlight on the Sync button --- */
+/* The ERP only updates on a sync click, so a stale last-sync must be
+   impossible to miss: amber pulsing button + a short note next to it.
+   Highlight only — nothing here triggers a sync. */
+#btn-sync.sync-stale { border-color: var(--amber); background: #fffaf0; color: var(--amber); font-weight: 700; animation: sync-pulse 1.6s ease-in-out infinite; }
+html[data-theme="dark"] #btn-sync.sync-stale { background: #2a2113; border-color: #6b5a2e; }
+@keyframes sync-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(183, 121, 31, .45); } 50% { box-shadow: 0 0 0 6px rgba(183, 121, 31, 0); } }
+.sync-stale-note { font-size: 12px; font-weight: 700; color: var(--amber); white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { #btn-sync.sync-stale { animation: none; } }
