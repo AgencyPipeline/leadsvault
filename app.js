@@ -459,6 +459,24 @@ function dailyChartSvg(series) {
 }
 
 // --- Dashboard -------------------------------------------------------
+// Batch 16: synchronous hero update for the period toggle. The
+// per-day figure is total-for-period / period, recomputed from the
+// leads the last render already loaded (loadLeads caches them in
+// leadsCache), so the number on screen matches the newly selected
+// period at once instead of waiting for the async re-render (three
+// API calls) — on a slow connection the old figure stayed visible
+// and read as the previous period's rate. The async re-render that
+// follows still refreshes everything from the server.
+function updatePeriodHero(view) {
+  if (!Array.isArray(leadsCache)) return;
+  const totalEl = view.querySelector('[data-hero-total-num]');
+  const perDayEl = view.querySelector('[data-per-day]');
+  if (!totalEl && !perDayEl) return;
+  const total = leadsCache.filter((l) => inPeriod(l.firstContactAt, dashPeriod, Date.now())).length;
+  if (totalEl) totalEl.textContent = String(total);
+  if (perDayEl) perDayEl.textContent = `${(total / dashPeriod).toFixed(1)} per day`;
+}
+
 async function renderDashboard(view) {
   const myToken = ++dashRenderToken;
   // Pipeline data feeds the Deal funnel card (stage counts + conversions).
@@ -499,7 +517,7 @@ async function renderDashboard(view) {
       <div class="period-toggle" role="group" aria-label="Period">${[7, 30, 90].map((n) => `<button class="period-btn ${dashPeriod === n ? 'active' : ''}" data-period="${n}">${n} days</button>`).join('')}</div>
     </div>
     <div class="kpi-grid kpi-hero">
-      <div class="kpi" data-hero="total"><div class="kpi-num">${f.total}</div><div class="kpi-label">Leads</div><div class="muted">${(f.total / dashPeriod).toFixed(1)} per day</div></div>
+      <div class="kpi" data-hero="total"><div class="kpi-num" data-hero-total-num>${f.total}</div><div class="kpi-label">Leads</div><div class="muted" data-per-day>${(f.total / dashPeriod).toFixed(1)} per day</div></div>
       <div class="kpi" data-hero="qualified"><div class="kpi-num">${f.qualified}</div><div class="kpi-label">Qualified leads</div><div class="muted">${pctLabel(f.qualifiedPct)} of leads qualify</div></div>
       <div class="kpi" data-hero="callBooked"><div class="kpi-num">${f.callBooked}</div><div class="kpi-label">Calls booked</div><div class="muted">${pctLabel(f.callBookedPct)} of qualified</div></div>
       <div class="kpi" data-hero="won"><div class="kpi-num">${f.won}</div><div class="kpi-label">Won</div><div class="muted">${pctLabel(f.wonPct)} of calls booked</div></div>
@@ -580,9 +598,14 @@ async function renderDashboard(view) {
   // the first tap looked dead and needed a second tap: update the
   // active state at once, then re-render. A failed render toasts
   // instead of silently leaving the old numbers up.
+  // Batch 16: the async re-render also left the per-day figure
+  // showing the previous period until it landed — update the hero
+  // total + per-day from the already-loaded leads at once (same
+  // computation the render uses), then let the re-render confirm it.
   view.querySelectorAll('[data-period]').forEach((el) => el.addEventListener('click', () => {
     dashPeriod = Number(el.dataset.period) || 30;
     view.querySelectorAll('[data-period]').forEach((b) => b.classList.toggle('active', b === el));
+    updatePeriodHero(view);
     renderDashboard(view).catch((e) => toast(e.message));
   }));
   // Action cards (mobile): the two numbers that need a human today.
