@@ -588,3 +588,15 @@ html[data-theme="dark"] #btn-sync.sync-stale { background: #2a2113; border-color
   .todo-actions .btn-call, .todo-actions .btn-wa, .todo-actions .btn-secondary { flex: 1; }
   .todo-meta input[type="date"], .todo-meta input[type="text"] { flex: 1; }
 }
+
+/* Batch 29 — Meeting logs + meeting-notes attach. Meeting rows reuse
+   .list-item; the attached-notes block inside a meeting row is
+   indented, and the attach form reuses .card/.form-grid. The
+   Remove button is a plain link-style button, same as other
+   destructive inline actions. */
+.meet-log-notes { margin-top: 8px; padding-left: 12px; border-left: 2px solid var(--line); }
+.meet-note { padding: 8px 0; }
+.meet-note a { font-weight: 600; }
+.meet-note-del { padding: 0; margin-top: 2px; }
+.meet-notes-form { margin-top: 12px; }
+.meet-notes-form h3 { margin-bottom: var(--space-2); }

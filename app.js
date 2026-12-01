@@ -62,6 +62,12 @@ function isNewLead(l) { return !!l && (!!l.isNew || l.leadStatus === 'New'); }
 function newBadgeHtml() { return '<span class="pill new-pill">NEW</span>'; }
 
 let leadsCache = [];
+// Batch 29: the lead whose detail modal is open (for the Meeting
+// logs refresh after a sync) and the meetings shown in its Meeting
+// logs (the attach form's meeting selector reads this list).
+let openLeadId = null;
+let openLeadRecord = null;
+let meetingLogsMeetings = [];
 let leadsView = 'all';
 let leadsMode = 'table';
 let leadsFilters = { search: '', status: '', aiStatus: '', source: '', need: '' };
@@ -384,6 +390,13 @@ async function syncNow() {
     } catch {}
     toast(`Sync done: ${data.inserted} new, ${data.updated} updated, ${data.totalLeads} total.${syncPushSuffix(data)}`);
     await rerenderCurrentView();
+    // Batch 29: the lead modal stays open across a sync — refresh
+    // its Meeting logs in place so a just-synced meeting or status
+    // change shows without reopening the lead. The form fields are
+    // untouched; only the #lm-timeline section re-fetches.
+    if (openLeadId && openLeadRecord && !$('#lead-modal').hidden) {
+      loadMeetingLogs(openLeadId, openLeadRecord).catch(() => {});
+    }
   } catch (e) {
     toast(e.message);
   } finally {
@@ -1035,7 +1048,9 @@ function recommendFollowUp(l) {
 function todoFollowUpLabel(l) { return recommendFollowUp(l).label; }
 // Pure HTML for the lead-detail section. Copy + wa.me only; there is
 // deliberately no send button and no API call in this section.
-function followUpSectionHtml(l) {
+// `idSuffix` lets the meeting-info panel reuse this section without
+// duplicating the copy button's id (both modals live in the DOM).
+function followUpSectionHtml(l, idSuffix = '') {
   const rec = recommendFollowUp(l);
   if (!rec.draft) {
     return `<div class="card followup-rec"><h3>Recommended follow-up</h3>
@@ -1048,7 +1063,7 @@ function followUpSectionHtml(l) {
     <p><strong>${esc(rec.label)}</strong> <span class="muted">— ${esc(rec.note)}</span></p>
     <p class="followup-draft">${esc(rec.draft)}</p>
     <div class="modal-actions">
-      <button class="btn-secondary" id="lm-copy-followup" type="button">Copy message</button>
+      <button class="btn-secondary" id="lm-copy-followup${idSuffix}" type="button">Copy message</button>
       ${wa ? `<a class="btn-wa" href="${esc(wa)}" target="_blank" rel="noopener">Open in WhatsApp</a>` : '<span class="muted">No WhatsApp number on this lead.</span>'}
     </div>
     <p class="muted">Suggestion only — nothing is sent from here. Copy it or open WhatsApp and send it from your own WhatsApp.</p></div>`;
@@ -1522,16 +1537,108 @@ function pastMeetingsHtml(meetings, leads, nowMs, opts = {}) {
 //
 // Meeting notes: one link row per event attachment
 // (ev.attachments[] with title + fileUrl — the "Notes by Gemini"
-// docs the calendar events carry). The working-copy mapEvent does
-// NOT map attachments yet, so the link lights up only once that
-// one-line Worker mapping lands at deploy time — never invent a link
-// when there is none.
+// docs the calendar events carry). Batch 29 maps them in the
+// Worker's mapEvent, so the link lights up once that Worker ships;
+// until then the frontend renders them when present and never
+// invents a link when there is none. Team-attached notes live in
+// D1 (meeting_notes) and render under "Meeting notes" below — the
+// old frontend-only lead.meetingNotesUrl hook is gone, replaced by
+// the D1-backed attach form.
 //
-// HOOK (manual link, not built yet): when a team member pastes a
-// notes/transcript link, it will live on the lead as
-// lead.meetingNotesUrl (needs a Worker field — no edit UI in this
-// batch, and never localStorage: per-browser storage is not shared
-// with the team). The panel already renders it when present.
+// Batch 29 — the meeting as a lead. A meeting with no ERP lead
+// gets the same treatment as a lead: an "Add as lead" button that
+// creates the lead from the meeting data through the existing
+// POST /api/leads path, and a Recommended follow-up computed from
+// the meeting description with the v37 evidence engine (see
+// meetingPseudoLead). No email is stored on the lead: the leads
+// table has no email column, and putting the booking email in the
+// notes would fake portfolio evidence (its domain matches the
+// portfolio check) — the email stays on the meeting record, in the
+// panel's Attendees list.
+// Pure: one labeled Cal.com field out of a description, or ''.
+function meetingFieldValue(desc, re) {
+  const m = String(desc || '').match(re);
+  return m ? m[1].trim() : '';
+}
+// Pure: the POST /api/leads body for this meeting, or null when no
+// phone parses (the ERP requires a WhatsApp number, so no button).
+// Business comes from "Your Business Description:", the deal value
+// from the stated AOV (a range like "2-5L" parses to its upper end
+// through the shared parser — the raw text stays in the notes so
+// the team can see it and correct it). Source is 'Other': there is
+// no 'Cal.com booking' source, and the sheet's Source dropdown
+// would reject one. First contact is the meeting time itself.
+function meetingLeadBody(ev, nowMs) {
+  const desc = String(ev.description || '');
+  const phone = meetingDescPhone(ev);
+  if (!phone) return null;
+  const aov = meetingFieldValue(desc, /^Average Order Value \(ticket size\):\s*(.+)$/im);
+  const business = meetingFieldValue(desc, /^Your Business Description:\s*(.+)$/im);
+  const when = `${meetDayLabel(ev.start, nowMs)} · ${istTime(ev.start)}`;
+  return {
+    fullName: meetingPersonName(ev.summary),
+    whatsappNumber: phone,
+    business,
+    source: 'Other', need: 'Performance marketing',
+    aiStatus: 'Needs human reply', leadStatus: 'New', dealStage: 'New',
+    dealValue: parseTicketAmount(desc) || 0,
+    notes: `Added from Cal.com booking ${when}${aov ? ` — AOV ${aov}` : ''}.`,
+    firstContactAt: ev.start || new Date().toISOString(),
+  };
+}
+// Pure: the meeting as a pseudo-lead for the follow-up engine. The
+// description is the evidence text: the AOV counts as the ticket
+// (parseTicketAmount), and budget / challenge / ₹50k / portfolio
+// are unanswered unless the description actually states them. The
+// Meet link in the description ("Where: https://meet.google.com/…")
+// is stripped first — it is our meeting link, not a portfolio the
+// lead shared (the Cal.com reschedule URL is already stripped
+// inside hasPortfolioEvidence).
+function meetingPseudoLead(ev, nowMs) {
+  const desc = String(ev.description || '');
+  const business = meetingFieldValue(desc, /^Your Business Description:\s*(.+)$/im);
+  const notes = desc.replace(/https?:\/\/meet\.google\.com\S*/gi, ' ');
+  return {
+    fullName: meetingPersonName(ev.summary),
+    whatsappNumber: meetingDescPhone(ev) || '',
+    business,
+    source: 'Other', need: 'Performance marketing',
+    aiStatus: 'Needs human reply', leadStatus: 'New', dealStage: 'New',
+    dealValue: parseTicketAmount(desc) || 0,
+    notes, lastAiMessage: '', briefFlag: '',
+  };
+}
+// Pure: the title + link rows of the "Add meeting notes" form.
+// `prefix` keeps the input ids distinct between the lead detail
+// ('lm') and the meeting panel ('meet').
+function meetingNoteFieldsHtml(prefix) {
+  return `<div class="form-grid">
+    ${fieldRow('Title', `<input id="${prefix}-note-title" maxlength="200" placeholder="e.g. Discovery call notes">`)}
+    ${fieldRow('Link', `<input id="${prefix}-note-url" placeholder="https://…">`)}
+  </div>`;
+}
+// Pure: the "Add meeting notes" form for ONE meeting (the meeting
+// panel). The save button carries the meeting's id / title / start
+// as data attributes; the lead detail's form (meetingLogsHtml) has
+// a meeting selector instead and reuses meetingNoteFieldsHtml.
+function meetingNotesFormHtml(ev, prefix) {
+  return `<div class="card meet-notes-form" id="${prefix}-note-form"><h3>Add meeting notes</h3>
+    <p class="muted">Attach a notes link to this meeting — a Google Doc, a Drive file, or any web link.</p>
+    ${meetingNoteFieldsHtml(prefix)}
+    <div class="modal-actions"><button type="button" class="btn-secondary" id="${prefix}-note-save" data-event-id="${esc(ev.id || '')}" data-event-title="${esc(ev.summary || '')}" data-event-start="${esc(ev.start || '')}">Add note</button></div>
+  </div>`;
+}
+// Pure: a clickable list of D1-attached meeting notes, with the
+// uploader + date on each. Delete is Admin+ only (the caller gates
+// it with isAdminOrSuperadmin()).
+function meetingNotesListHtml(notes, canDelete) {
+  if (!notes || !notes.length) return '<p class="muted">No notes attached to this meeting yet.</p>';
+  return notes.map((n) => `<div class="list-item meet-note">
+    <a href="${esc(n.url)}" target="_blank" rel="noopener">${esc(n.title)}</a>
+    <div class="muted">${esc(n.created_by_name || n.created_by || 'Someone')} · ${fmtDate(n.created_at)}</div>
+    ${canDelete ? `<button type="button" class="btn-link meet-note-del" data-note-id="${n.id}">Remove</button>` : ''}
+  </div>`).join('');
+}
 function meetInfoHtml(ev, nowMs, lead) {
   const name = meetingPersonName(ev.summary);
   const when = `${meetDayLabel(ev.start, nowMs)} · ${istTime(ev.start)}${ev.end && String(ev.end).includes('T') ? ' – ' + istTime(ev.end) : ''}`;
@@ -1550,7 +1657,17 @@ function meetInfoHtml(ev, nowMs, lead) {
   for (const a of (ev.attachments || [])) {
     if (a && a.fileUrl) noteLinks.push({ label: a.title || 'Meeting notes', url: a.fileUrl });
   }
-  if (lead && lead.meetingNotesUrl) noteLinks.push({ label: 'Meeting notes', url: lead.meetingNotesUrl });
+  // Batch 29: an unmatched meeting gets the same treatment as a
+  // lead — an "Add as lead" button (only when a phone parses) and
+  // the Recommended follow-up for the meeting, computed from the
+  // description with the v37 evidence engine. A matched meeting
+  // gets the D1-backed attach form instead (its notes list is
+  // filled in by openMeetInfo); the lead detail is where the team
+  // normally attaches, after Add as lead.
+  const pseudo = !lead ? meetingPseudoLead(ev, nowMs) : null;
+  const addLeadBtn = (!lead && descPhone)
+    ? `<div class="modal-actions"><button type="button" class="btn-primary" id="meet-info-add-lead">Add as lead</button></div>`
+    : '';
   return `<p><strong>${esc(name || ev.summary || '(No title)')}</strong></p>
     <p class="muted">${esc(when)}</p>
     ${cal ? `<p class="muted">Calendar: ${esc(cal)}</p>` : ''}
@@ -1558,7 +1675,10 @@ function meetInfoHtml(ev, nowMs, lead) {
     ${showPhone ? `<p>WhatsApp number: <strong>${esc(descPhone)}</strong></p>` : ''}
     ${desc ? `<div class="event-desc">${formatEventDescription(ev.description)}</div>` : ''}
     ${attendees.length ? `<h3 class="event-h">Attendees</h3><p>${attendees.map((a) => esc(a)).join('<br>')}</p>` : ''}
+    ${addLeadBtn}
+    ${pseudo ? followUpSectionHtml(pseudo, '-meet') : ''}
     ${noteLinks.length ? `<h3 class="event-h">Meeting notes</h3>${noteLinks.map((n) => `<p><a href="${esc(n.url)}" target="_blank" rel="noopener">${esc(n.label)}</a></p>`).join('')}` : ''}
+    ${lead ? `<div id="meet-info-notes"><p class="muted">Loading meeting notes…</p></div>${meetingNotesFormHtml(ev, 'meet')}` : ''}
     <div class="modal-actions">
       ${descPhone ? `<button type="button" class="btn-call" id="meet-info-call">Call</button><a class="btn-wa" href="${esc(waHref(descPhone))}" target="_blank" rel="noopener">WhatsApp</a>` : ''}
       ${ev.hangoutLink ? `<a class="btn-primary" href="${esc(ev.hangoutLink)}" target="_blank" rel="noopener">Join Meet</a>` : ''}
@@ -1566,7 +1686,68 @@ function meetInfoHtml(ev, nowMs, lead) {
     </div>`;
 }
 
-function openMeetInfo(ev, nowMs, lead) {
+// Shared save for both "Add meeting notes" forms: reads the title
+// + link, POSTs to /api/leads/:id/meeting-notes, then re-runs onDone
+// (which re-renders the notes list). A missing endpoint (live Worker
+// pre-1.0.12) hides the form and shows the graceful note instead of
+// an error toast loop — the form only renders when the GET
+// succeeded, so this is a safety net, not the normal case.
+async function saveMeetingNote(prefix, leadId, ev, onDone) {
+  const titleEl = document.getElementById(prefix + '-note-title');
+  const urlEl = document.getElementById(prefix + '-note-url');
+  const title = ((titleEl && titleEl.value) || '').trim();
+  const url = ((urlEl && urlEl.value) || '').trim();
+  if (!title) { toast('Give the note a title.'); return; }
+  if (!url) { toast('Paste the notes link.'); return; }
+  try {
+    await api(`/api/leads/${leadId}/meeting-notes`, 'POST', { event_id: ev.id || '', event_title: ev.summary || '', event_start: ev.start || '', title, url });
+    toast('Meeting note added.');
+    if (titleEl) titleEl.value = '';
+    if (urlEl) urlEl.value = '';
+    if (onDone) await onDone();
+  } catch (e) {
+    if (/404|not found/i.test(e.message || '')) {
+      const form = document.getElementById(prefix + '-note-form');
+      if (form) form.style.display = 'none';
+      toast('Meeting notes attach after the next update.');
+    } else toast(e.message);
+  }
+}
+// Shared delete binding for attached-note "Remove" buttons
+// (Admin+ only — the buttons only render for Admin/Superadmin).
+function bindMeetingNoteDeletes(container, leadId, onDone) {
+  if (!container) return;
+  container.querySelectorAll('.meet-note-del').forEach((btn) => btn.addEventListener('click', async () => {
+    const ok = await confirmDialog({ title: 'Remove meeting note', message: 'Remove this attached note? The link itself is not deleted.', okLabel: 'Remove note' });
+    if (!ok) return;
+    try {
+      await api(`/api/leads/${leadId}/meeting-notes/${btn.dataset.noteId}`, 'DELETE');
+      toast('Meeting note removed.');
+      if (onDone) await onDone();
+    } catch (e) { toast(e.message); }
+  }));
+}
+// The meeting panel's attached-notes list for one meeting (D1
+// notes only — the event's own attachments render in meetInfoHtml).
+// A failed fetch means the endpoint is unavailable on the live
+// Worker: the notes attach after the next update — never an error
+// toast loop, never a fake success.
+async function loadMeetInfoNotes(ev, lead) {
+  const box = document.getElementById('meet-info-notes');
+  if (!box) return;
+  try {
+    const data = await api(`/api/leads/${lead.id}/meeting-notes`, 'GET');
+    const mine = (data.notes || []).filter((n) => (n.event_id || '') === (ev.id || ''));
+    box.innerHTML = `<h3 class="event-h">Attached notes</h3>` + meetingNotesListHtml(mine, isAdminOrSuperadmin());
+    bindMeetingNoteDeletes(box, lead.id, () => loadMeetInfoNotes(ev, lead));
+  } catch {
+    box.innerHTML = '<p class="muted">Meeting notes attach after the next update.</p>';
+    const form = document.getElementById('meet-note-form');
+    if (form) form.style.display = 'none';
+  }
+}
+
+function openMeetInfo(ev, nowMs, lead, leads) {
   if (!ev) return;
   document.getElementById('event-modal-title').textContent = meetingPersonName(ev.summary) || ev.summary || '(No title)';
   document.getElementById('event-modal-body').innerHTML = meetInfoHtml(ev, nowMs, lead);
@@ -1578,6 +1759,52 @@ function openMeetInfo(ev, nowMs, lead) {
     const phone = meetingDescPhone(ev);
     if (phone) confirmAndCall({ fullName: meetingPersonName(ev.summary), whatsappNumber: phone });
   });
+  // Batch 29: the panel's Recommended follow-up copies like the
+  // lead detail's (same draft, same rule — nothing is sent here).
+  const copyBtn = document.getElementById('lm-copy-followup-meet');
+  if (copyBtn) copyBtn.addEventListener('click', () => {
+    const pseudo = meetingPseudoLead(ev, nowMs);
+    if (pseudo) copyFollowUpDraft(recommendFollowUp(pseudo).draft);
+  });
+  // Batch 29: Add as lead — the ERP's own create path, then the new
+  // lead's detail opens (with this meeting pre-selected in its
+  // Meeting logs attach form). A lead that already exists for this
+  // number opens directly instead of a second POST.
+  const addBtn = document.getElementById('meet-info-add-lead');
+  if (addBtn) addBtn.addEventListener('click', async () => {
+    const body = meetingLeadBody(ev, nowMs);
+    if (!body) return;
+    addBtn.disabled = true;
+    try {
+      const known = (leads || leadsCache || []).find((l) => digitsOf(l.whatsappNumber) === digitsOf(body.whatsappNumber));
+      if (known) { document.getElementById('event-modal').hidden = true; openLead(known.id, { focusEventId: ev.id }); return; }
+      const data = await api('/api/leads', 'POST', body);
+      const created = data.lead;
+      toast('Lead added.');
+      if (created && !leadsCache.some((l) => l.id === created.id)) leadsCache.push(created);
+      document.getElementById('event-modal').hidden = true;
+      if (created) openLead(created.id, { focusEventId: ev.id });
+    } catch (e) {
+      // A lead created between the check and the POST lands here as
+      // "already exists" — find it and open it instead of failing.
+      if (/already exists/i.test(e.message || '')) {
+        try {
+          const fresh = await loadLeads(true);
+          const found = fresh.find((l) => digitsOf(l.whatsappNumber) === digitsOf(body.whatsappNumber));
+          if (found) { document.getElementById('event-modal').hidden = true; openLead(found.id, { focusEventId: ev.id }); return; }
+        } catch { /* fall through to the toast */ }
+      }
+      toast(e.message);
+    } finally { addBtn.disabled = false; }
+  });
+  // Batch 29: the attach form + notes list, only when the meeting
+  // already has a lead (an unmatched meeting has none — the team
+  // adds the lead first, then attaches from its detail).
+  if (lead) {
+    loadMeetInfoNotes(ev, lead);
+    const saveBtn = document.getElementById('meet-note-save');
+    if (saveBtn) saveBtn.addEventListener('click', () => saveMeetingNote('meet', lead.id, ev, () => loadMeetInfoNotes(ev, lead)));
+  }
 }
 
 // Wire one meetings section's buttons. `prefix` is '' for upcoming
@@ -1608,7 +1835,7 @@ function bindMeetingButtons(view, meetings, leads, nowMs, prefix = '') {
     // opens the lead detail instead of the bare meeting panel.
     const { lead } = resolveMeetingContact(item, leads);
     if (lead) openLead(lead.id);
-    else openMeetInfo(item, nowMs);
+    else openMeetInfo(item, nowMs, undefined, leads);
   }));
 }
 
@@ -2361,12 +2588,23 @@ function todoTasksHtml() {
 
 // --- Batch 25: To-do board (task types, not dates) --------------------
 // --- Batch 26: eleven columns — the full organisational process -------
+// --- Batch 29: nine columns — "New leads" and "Needs human reply"
+//     removed from the To-do board only (Monish, 1 Dec, from the
+//     board screenshot). They are intake states, not work stages: a
+//     brand-new lead and a lead waiting on a human reply have no
+//     task yet, so they get no To-do card and never leak into
+//     another column. They still live in the system — Leads list,
+//     Leads kanban and Dashboard are untouched. A lead in either
+//     state WITH an outstanding follow-up / action still shows in
+//     Follow-ups (the chase is the task); a lead with a live AI
+//     signal (Call booked, Fee discussed, Waiting on partner) sits
+//     in that signal's column as before.
 // The full #/todo view is a Kanban board organised by the TASK the
 // team has to do — not by due date. Columns are the ERP's real
-// workflow stages, never invented values: lead statuses (New,
-// Follow-up, Won - Client), deal stages (Discovery call, Proposal,
-// Negotiation, Won), AI statuses (Needs human reply, Waiting on
-// partner, Call booked, Fee discussed, AI responding). Every card
+// workflow stages, never invented values: lead statuses (Follow-up,
+// Won - Client), deal stages (Discovery call, Proposal,
+// Negotiation, Won), AI statuses (Waiting on partner, Call booked,
+// Fee discussed, AI responding). Every card
 // still shows its due date with an overdue / due-today highlight, so
 // urgency is visible inside every column instead of being the
 // columns. Team tasks will join the board later as their own lane
@@ -2374,20 +2612,23 @@ function todoTasksHtml() {
 // data-todo-board for that, but no team-task cards are built here.
 //
 // Not columns, and why:
+// - "New leads" and "Needs human reply" are intake states, not
+//   work — removed in batch 29 (see above). New leads surface in
+//   the Leads view and on the Dashboard; a lead waiting on a human
+//   reply surfaces in the Leads view's Needs-human filter and in
+//   the Dashboard's Needs-human card.
 // - "Cold / no reply" is a non-response state, not a work stage —
 //   those leads surface in the Leads view's No-response filter, and
-//   a cold lead with leadStatus New still shows in New leads.
+//   a cold lead with a follow-up due still shows in Follow-ups.
 // - "Qualified" has no column of its own: a qualified lead's next
 //   step IS its deal stage (Discovery / Proposal / Negotiation), and
 //   a qualified lead with nothing outstanding has no task to show.
 // - Disqualified / Spam / Lost are terminal, not work — a lead there
-//   only appears when a live AI signal (e.g. Needs human reply)
+//   only appears when a live AI signal (e.g. Call booked)
 //   still claims it, which the team resolves by clearing the signal.
 // - "Contacted" is a lead status nobody uses in the sheet (0 leads)
 //   — not a stage the team works through.
 const TODO_BOARD_COLS = [
-  { stage: 'new', title: 'New leads' },
-  { stage: 'needs-human', title: 'Needs human reply' },
   { stage: 'follow-ups', title: 'Follow-ups' },
   { stage: 'discovery', title: 'Discovery call' },
   { stage: 'call-booked', title: 'Call booked' },
@@ -2401,19 +2642,20 @@ const TODO_BOARD_COLS = [
 
 // Pure: which board column a lead belongs in. Precedence is the task
 // type, most specific first: Done (marked done this session) >
-// "Needs human reply" > "Waiting on partner" > "Call booked" >
+// "Waiting on partner" > "Call booked" >
 // "Fee discussed" > an outstanding follow-up / action >
-// Discovery call > Proposal sent > Negotiation > Won > New.
+// Discovery call > Proposal sent > Negotiation > Won.
 // A proposal with a follow-up due sits in Follow-ups (the chase is
 // the task); once the follow-up is done it falls back to Proposal
 // sent. A won deal with a live follow-up sits in Follow-ups (the
 // follow-up — e.g. onboarding — is the work); a won deal with
 // nothing outstanding sits in Won. A lead in none of these has no
-// outstanding task and is not on the board.
+// outstanding task and is not on the board — that includes a plain
+// New lead and a lead whose only signal is Needs human reply
+// (batch 29: no card, no reassignment to another column).
 function todoBoardColumn(lead, doneIds) {
   if (!lead) return '';
   if (doneIds && doneIds.has(lead.id)) return 'done';
-  if (lead.aiStatus === 'Needs human reply') return 'needs-human';
   if (lead.aiStatus === 'Waiting on partner') return 'pending';
   if (lead.aiStatus === 'Call booked') return 'call-booked';
   if (lead.aiStatus === 'Fee discussed') return 'fee-discussed';
@@ -2422,7 +2664,6 @@ function todoBoardColumn(lead, doneIds) {
   if (lead.dealStage === 'Proposal') return 'proposal';
   if (lead.dealStage === 'Negotiation') return 'negotiation';
   if (lead.dealStage === 'Won' || lead.leadStatus === 'Won - Client') return 'won';
-  if (lead.leadStatus === 'New') return 'new';
   return '';
 }
 
@@ -2435,31 +2676,27 @@ function todoBoardColumn(lead, doneIds) {
 // exactly that — Soham dragged Pending → Follow-ups → Pending came
 // back with Status Follow-up and a follow-up date he never had).
 // The four asserted fields are the round-trip contract; dealStage is
-// set only by the stage columns (New / Needs human reply reset it to
-// New — a fresh lead has no pipeline stage; Discovery / Proposal /
+// set only by the stage columns (Discovery / Proposal /
 // Negotiation / Won set their stage) and is otherwise left alone, so
 // a Proposal lead dragged to Follow-ups keeps its Proposal stage.
 // Key order is fixed (leadStatus, aiStatus, dealStage, nextFollowUp,
 // nextAction) so the tests can assert exact bodies.
 //
 // Canonical leadStatus per column, from the live sheet (1 Dec,
-// 91 leads): the four AI-status columns all use 'New' — 18 of 25
-// Needs-human leads are New, 5 of 6 Fee-discussed leads are New,
-// the one Pending lead was New, Call booked is tied 2 New / 2
-// Qualified (the tie breaks to New — it never fires CAPI and never
-// qualifies by accident). The pipeline columns use 'Qualified' —
-// discovery, proposal and negotiation only happen with qualified
-// leads. A drag that moves a lead TO Qualified fires the Worker's
-// CompleteRegistration CAPI event (only if it was not already
-// Qualified); a drag TO Won - Client fires Purchase; dragging away
-// from Qualified sends nothing. All explicit team drags, recorded
-// in the Activity Log.
+// 91 leads): the three AI-status columns all use 'New' — 5 of 6
+// Fee-discussed leads are New, the one Pending lead was New, Call
+// booked is tied 2 New / 2 Qualified (the tie breaks to New — it
+// never fires CAPI and never qualifies by accident). The pipeline
+// columns use 'Qualified' — discovery, proposal and negotiation
+// only happen with qualified leads. A drag that moves a lead TO
+// Qualified fires the Worker's CompleteRegistration CAPI event (only
+// if it was not already Qualified); a drag TO Won - Client fires
+// Purchase; dragging away from Qualified sends nothing. All explicit
+// team drags, recorded in the Activity Log.
 function todoDropPatch(target, lead) {
   if (!target || !lead) return null;
   switch (target) {
     case 'done': return { nextFollowUp: '', nextAction: '' };
-    case 'new': return { leadStatus: 'New', aiStatus: 'AI responding', dealStage: 'New', nextFollowUp: '', nextAction: '' };
-    case 'needs-human': return { leadStatus: 'New', aiStatus: 'Needs human reply', dealStage: 'New', nextFollowUp: '', nextAction: '' };
     case 'follow-ups': {
       const patch = { leadStatus: 'Follow-up', aiStatus: 'AI responding' };
       if (!String(lead.nextFollowUp || '').slice(0, 10)) patch.nextFollowUp = todayIstStr();
@@ -2505,7 +2742,7 @@ function todoBoardCard(l) {
   </div>`;
 }
 
-// Pure HTML for the board: all eleven columns always render (an empty
+// Pure HTML for the board: all nine columns always render (an empty
 // column is a workflow stage with nothing in it, not a missing
 // column). Cards sort most urgent first inside a column — overdue,
 // then today, then dated, then undated, then by name.
@@ -2715,7 +2952,7 @@ async function renderTodo(view) {
   await loadLeads();
   await loadTasks();
   view.innerHTML = `<div class="page-head"><h1>To-do</h1>
-    <p class="sub">New leads, replies, follow-ups, calls, proposals, negotiations and closes — drag a card to move it.</p></div>
+    <p class="sub">Follow-ups, calls, proposals, negotiations and closes — drag a card to move it.</p></div>
     <div data-todo-root></div>`;
   renderTodoInto(view.querySelector('[data-todo-root]'));
 }
@@ -2792,12 +3029,149 @@ function fieldRow(label, inner) {
   return `<div><label>${label}</label>${inner}</div>`;
 }
 
-async function openLead(id) {
+// --- Batch 29: Meeting logs ------------------------------------------
+// The lead detail's "Timeline" is now "Meeting logs": the Activity
+// Log entries AND the lead's past meetings, merged newest first —
+// so the section is never empty for a lead with meetings even when
+// the log has nothing yet, and a logged call shows up next to the
+// meet it was about. Two things made it empty before: the sync pull
+// adopted status changes with no Activity Log entry at all (batch
+// 29 logs those as 'lead.sync' in the Worker), and the log-call
+// endpoint is not live yet (batch 19 Worker, still undeployed), so
+// no 'lead.call' entries could exist. The meetings half of this
+// merge does not depend on either — a lead with a booked meet shows
+// it here as soon as the calendar feed returns it.
+// Pure: does this calendar event belong to this lead? Number match
+// first (the daksh → Damah case), then an exact full-name match.
+// Deliberately NO first-name-only fallback here: with a single lead
+// there is no list to check uniqueness against, and a first-name
+// match would false-positive on any other lead sharing the name.
+function meetingBelongsToLead(ev, lead) {
+  if (!ev || !lead) return false;
+  const phone = meetingDescPhone(ev);
+  if (phone && digitsOf(phone) && digitsOf(phone) === digitsOf(lead.whatsappNumber)) return true;
+  const want = String(meetingPersonName(ev.summary) || '').trim().toLowerCase();
+  const name = String(lead.fullName || '').trim().toLowerCase();
+  return !!want && want === name;
+}
+// Pure: merge activity entries + past meetings into one
+// newest-first list. `activities` are audit_log rows; `meetings`
+// are the lead's past calendar events; `notes` are the lead's D1
+// meeting notes (each meeting carries its own).
+function meetingLogEntries(activities, meetings, notes) {
+  const out = [];
+  for (const e of (activities || [])) {
+    out.push({ kind: 'activity', ts: e.created_at || '', actor: e.actor_name || e.actor_email || 'Someone', role: e.actor_role || '', action: e.action || '', detail: e.detail || '' });
+  }
+  for (const ev of (meetings || [])) {
+    out.push({ kind: 'meeting', ts: ev.start || '', ev, notes: (notes || []).filter((n) => (n.event_id || '') === (ev.id || '')) });
+  }
+  out.sort((a, b) => (Date.parse(b.ts || '') || 0) - (Date.parse(a.ts || '') || 0));
+  return out;
+}
+// Pure HTML for one merged entry.
+function meetingLogEntryHtml(entry, canDeleteNote, nowMs) {
+  if (entry.kind === 'activity') {
+    return `<div class="list-item">
+      <strong>${esc(entry.actor)}</strong> <span class="muted">(${esc(entry.role)})</span> · ${esc(entry.action)}
+      <div class="muted">${fmtDate(entry.ts)}</div>
+      ${entry.detail ? `<div>${esc(entry.detail)}</div>` : ''}
+    </div>`;
+  }
+  const ev = entry.ev;
+  const when = `${meetDayLabel(ev.start, nowMs)} · ${istTime(ev.start)}${ev.end && String(ev.end).includes('T') ? ' – ' + istTime(ev.end) : ''}`;
+  const links = [];
+  if (ev.hangoutLink) links.push(`<a href="${esc(ev.hangoutLink)}" target="_blank" rel="noopener">Join Meet</a>`);
+  for (const a of (ev.attachments || [])) {
+    if (a && a.fileUrl) links.push(`<a href="${esc(a.fileUrl)}" target="_blank" rel="noopener">${esc(a.title || 'Meeting notes')}</a>`);
+  }
+  return `<div class="list-item meet-log">
+    <strong>${esc(meetingPersonName(ev.summary) || ev.summary || '(No title)')}</strong> <span class="muted">· ${esc(when)}</span>
+    ${links.length ? `<div>${links.join(' · ')}</div>` : ''}
+    ${entry.notes && entry.notes.length ? `<div class="meet-log-notes">${meetingNotesListHtml(entry.notes, canDeleteNote)}</div>` : ''}
+  </div>`;
+}
+// Pure HTML for the whole Meeting logs section, including the
+// attach form (or the graceful note when the notes endpoint is
+// unavailable). `meetings` are the lead's past meetings for the
+// form's selector; `focusEventId` pre-selects one — the meeting
+// the lead was just added from. When the Activity Log fetch failed
+// but meetings exist, the meetings still render with a short note;
+// when everything failed, the section says so instead of sitting
+// on "Loading…".
+function meetingLogsHtml(entries, meetings, notesAvailable, focusEventId, canDeleteNote, nowMs, activityFailed) {
+  let body = '';
+  if (activityFailed && !entries.length) {
+    body = '<p class="muted">Could not load the meeting logs.</p>';
+  } else {
+    body = (activityFailed ? '<p class="muted">Activity log could not be loaded — meetings below.</p>' : '')
+      + (entries.length
+        ? entries.map((e) => meetingLogEntryHtml(e, canDeleteNote, nowMs)).join('')
+        : '<p class="muted">No meetings or activity recorded yet.</p>');
+  }
+  const form = !notesAvailable
+    ? '<p class="muted">Meeting notes attach after the next update.</p>'
+    : (meetings && meetings.length
+      ? `<div class="card meet-notes-form" id="lm-note-form"><h3>Add meeting notes</h3>
+        <p class="muted">Attach a notes link to one of this lead's meetings — a Google Doc, a Drive file, or any web link.</p>
+        <div class="form-grid">
+          ${fieldRow('Meeting', `<select id="lm-note-meeting">${meetings.map((ev) => `<option value="${esc(ev.id || '')}" ${ev.id === focusEventId ? 'selected' : ''}>${esc(meetingPersonName(ev.summary) || ev.summary || '(No title)')} — ${esc(meetDayLabel(ev.start, nowMs))} ${esc(istTime(ev.start))}</option>`).join('')}</select>`)}
+          ${fieldRow('Title', `<input id="lm-note-title" maxlength="200" placeholder="e.g. Discovery call notes">`)}
+          ${fieldRow('Link', `<input id="lm-note-url" placeholder="https://…">`)}
+        </div>
+        <div class="modal-actions"><button type="button" class="btn-secondary" id="lm-note-save">Add note</button></div>
+      </div>`
+      : '');
+  return `<h3>Meeting logs</h3>${body}${form}`;
+}
+// Load + render the Meeting logs section for an open lead detail.
+// Three best-effort fetches in parallel: the Activity Log, the
+// calendar feed (past meetings for this lead), and the D1 meeting
+// notes. Any one failing still renders the rest — the section never
+// toasts on load and never sits on "Loading…". Re-run after a save
+// / delete / sync to refresh in place.
+async function loadMeetingLogs(id, lead, focusEventId) {
+  const el = $('#lm-timeline');
+  if (!el) return;
+  const nowMs = Date.now();
+  const [acts, events, notesRes] = await Promise.allSettled([
+    api(`/api/activity-log?lead_id=${id}&limit=100`, 'GET'),
+    fetchMeetEvents(),
+    api(`/api/leads/${id}/meeting-notes`, 'GET'),
+  ]);
+  const el2 = $('#lm-timeline');
+  if (!el2) return;
+  const activityFailed = acts.status === 'rejected';
+  const activities = activityFailed ? [] : ((acts.value && acts.value.entries) || []);
+  const allEvents = events.status === 'fulfilled' ? (events.value || []) : [];
+  const meetings = pastMeetings(allEvents, nowMs).items.filter((ev) => meetingBelongsToLead(ev, lead));
+  meetingLogsMeetings = meetings;
+  const notesAvailable = notesRes.status === 'fulfilled';
+  const notes = notesAvailable ? ((notesRes.value && notesRes.value.notes) || []) : [];
+  const entries = meetingLogEntries(activities, meetings, notes);
+  el2.innerHTML = meetingLogsHtml(entries, meetings, notesAvailable, focusEventId || '', isAdminOrSuperadmin(), nowMs, activityFailed);
+  // Attach form (only rendered when the endpoint is available and
+  // the lead has past meetings).
+  const saveBtn = $('#lm-note-save');
+  if (saveBtn) saveBtn.addEventListener('click', async () => {
+    const sel = $('#lm-note-meeting');
+    const ev = meetingLogsMeetings.find((m) => (m.id || '') === (sel ? sel.value : ''));
+    if (!ev) { toast('Pick a meeting first.'); return; }
+    await saveMeetingNote('lm', id, ev, () => loadMeetingLogs(id, lead, ev.id));
+  });
+  bindMeetingNoteDeletes(el2, id, () => loadMeetingLogs(id, lead, focusEventId || ''));
+}
+
+async function openLead(id, opts = {}) {
   // A click that follows a kanban drag (desktop or touch) must not open
   // the lead — the user was moving the card, not tapping it.
   if (kanbanClickSuppressed()) return;
   const data = await api(`/api/leads/${id}`, 'GET');
   const l = data.lead;
+  // Batch 29: remember the open lead so a sync can refresh its
+  // Meeting logs in place (see syncNow).
+  openLeadId = id;
+  openLeadRecord = l;
   $('#lead-modal-title').innerHTML = `${esc(l.fullName || 'No name')} · ${esc(l.whatsappNumber)}${isNewLead(l) ? ' ' + newBadgeHtml() : ''}`;
   const team = isManagerOrAbove()
     ? await api('/api/team', 'GET').catch(() => ({ members: [] }))
@@ -2822,7 +3196,7 @@ async function openLead(id) {
       ${fieldRow('Lead status', `<select id="lm-status"><option value="Qualified" ${l.leadStatus === 'Qualified' ? 'selected' : ''}>Qualified</option><option value="Disqualified" ${l.leadStatus === 'Disqualified' ? 'selected' : ''}>Not qualified</option></select>`)}
       ${fieldRow('Reason', `<select id="lm-reason"><option value="">—</option>${selectOptions(REASONS, l.reason)}</select>`)}
     </div>
-    <p class="muted">As a pre-qualifier you can only mark this lead Qualified / Not qualified and set the reason. Your decision is recorded with your name and time in the lead's Timeline (visible to Admin/Manager).</p>` : `
+    <p class="muted">As a pre-qualifier you can only mark this lead Qualified / Not qualified and set the reason. Your decision is recorded with your name and time in the lead's Meeting logs (visible to Admin/Manager).</p>` : `
     <div class="form-grid">
       ${fieldRow('WhatsApp number', phoneFieldHtml(l))}
       ${fieldRow('Full name', `<input id="lm-name" value="${esc(l.fullName)}">`)}
@@ -2856,25 +3230,14 @@ async function openLead(id) {
     <div id="lm-meet"></div>
     ${logCallBoxHtml()}
     <div id="lm-txns"><h3>Transactions &amp; notes</h3><p class="muted">Loading…</p></div>
-    ${isManagerOrAbove() ? '<div id="lm-timeline"><h3>Timeline</h3><p class="muted">Loading…</p></div>' : ''}`;
+    ${isManagerOrAbove() ? '<div id="lm-timeline"><h3>Meeting logs</h3><p class="muted">Loading…</p></div>' : ''}`;
   $('#lead-modal').hidden = false;
-  // Per-lead timeline (Superadmin/Admin/Manager only — the endpoint
-  // is closed to closers and pre-qualifiers, so they get no Timeline
-  // section at all).
+  // Meeting logs (Superadmin/Admin/Manager only — the endpoint
+  // is closed to closers and pre-qualifiers, so they get no
+  // Meeting logs section at all). Activity Log entries + the
+  // lead's past meetings, merged newest first.
   if (isManagerOrAbove()) {
-    api(`/api/activity-log?lead_id=${id}&limit=100`, 'GET').then((data) => {
-      const el = $('#lm-timeline');
-      if (!el) return;
-      const entries = data.entries || [];
-      el.innerHTML = '<h3>Timeline</h3>' + (entries.map((e) => `<div class="list-item">
-        <strong>${esc(e.actor_name || e.actor_email || 'Someone')}</strong> <span class="muted">(${esc(e.actor_role || '')})</span> · ${esc(e.action)}
-        <div class="muted">${fmtDate(e.created_at)}</div>
-        ${e.detail ? `<div>${esc(e.detail)}</div>` : ''}
-      </div>`).join('') || '<p class="muted">No activity recorded yet.</p>');
-    }).catch(() => {
-      const el = $('#lm-timeline');
-      if (el) el.innerHTML = '<h3>Timeline</h3><p class="muted">Could not load the timeline.</p>';
-    });
+    loadMeetingLogs(id, l, opts.focusEventId).catch(() => {});
   }
   // Tap-to-call: one button, beside the phone field. It never dials
   // directly — confirmAndCall shows the name + number first.
