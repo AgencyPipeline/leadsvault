@@ -749,17 +749,24 @@ function upcomingMeetings(events, nowMs, days = UPCOMING_MEETINGS_DAYS, max = UP
   return { items: all.slice(0, max), total: all.length };
 }
 
-// Pure: match a meet to a lead by name, case-insensitively. On a
-// shared name, prefer the lead marked Call booked, then one with a
-// next follow-up set. No match returns null — the meet still shows,
-// just without action buttons.
+// Pure: match a meet to a lead by name, case-insensitively. Exact
+// full-name match first (shared name: Call booked, then a next
+// follow-up). Fallback: the event title is a first name — "Call with
+// Saroop" links the unique lead whose first name is Saroop. A first
+// name shared by two or more leads is ambiguous — return null rather
+// than guess. No match returns null — the meet still shows, just
+// without action buttons.
 function matchLeadForMeeting(name, leads) {
   const want = String(name || '').trim().toLowerCase();
   if (!want) return null;
-  const matches = (leads || []).filter((l) => String(l.fullName || '').trim().toLowerCase() === want);
-  if (!matches.length) return null;
-  const rank = (l) => (l.aiStatus === 'Call booked' ? 0 : l.nextFollowUp ? 1 : 2);
-  return matches.slice().sort((a, b) => rank(a) - rank(b))[0];
+  const exact = (leads || []).filter((l) => String(l.fullName || '').trim().toLowerCase() === want);
+  if (exact.length) {
+    const rank = (l) => (l.aiStatus === 'Call booked' ? 0 : l.nextFollowUp ? 1 : 2);
+    return exact.slice().sort((a, b) => rank(a) - rank(b))[0];
+  }
+  const firstName = (l) => String(l.fullName || '').trim().split(/\s+/)[0].toLowerCase();
+  const firsts = (leads || []).filter((l) => firstName(l) && firstName(l) === want);
+  return firsts.length === 1 ? firsts[0] : null;
 }
 
 // Pure: wa.me link for a number — same +91 rule as telHref.
@@ -770,15 +777,24 @@ function waHref(number) {
   return 'https://wa.me/' + digits;
 }
 
-// Pure HTML for the section. `meetings` is upcomingMeetings() output;
-// `leads` is the Dashboard's scoped lead list. Rows with a matched
-// lead open it on click; the Call / WhatsApp buttons stop that click.
-// The Call button never dials directly — it goes through
-// confirmAndCall, the same confirm the lead detail uses. There is no
-// tel: link anywhere in this markup.
-function upcomingMeetingsHtml(meetings, leads, nowMs) {
+// Pure HTML for the section. `meetings` is upcomingMeetings() (or
+// pastMeetings()) output; `leads` is the Dashboard's scoped lead
+// list. Rows with a matched lead open it on click; the Call /
+// WhatsApp / View info buttons stop that click. The Call button
+// never dials directly — it goes through confirmAndCall, the same
+// confirm the lead detail uses. There is no tel: link anywhere in
+// this markup. `opts` picks the heading / empty text /
+// data-attribute prefix: the default is the upcoming section
+// (data-meet-call …); the past section passes prefix 'past'
+// (data-past-call …) because the two sections share a page and their
+// buttons need distinct attributes.
+function upcomingMeetingsHtml(meetings, leads, nowMs, opts = {}) {
+  const title = opts.title || 'Upcoming meetings';
+  const emptyText = opts.empty || 'No upcoming meetings';
+  const moreWord = opts.moreWord || 'upcoming';
+  const p = opts.prefix ? opts.prefix + '-' : '';
   if (!meetings || !meetings.items.length) {
-    return '<div class="card" data-meetings><h2>Upcoming meetings</h2><p class="muted">No upcoming meetings</p></div>';
+    return `<div class="card" data-meetings><h2>${esc(title)}</h2><p class="muted">${esc(emptyText)}</p></div>`;
   }
   const rows = meetings.items.map((e, i) => {
     const name = meetingPersonName(e.summary);
@@ -792,10 +808,14 @@ function upcomingMeetingsHtml(meetings, leads, nowMs) {
       if (Number(lead.dealValue) > 0) bits.push('Deal ' + fmtINR(lead.dealValue));
     }
     const when = `${meetDayLabel(e.start, nowMs)} · ${istTime(e.start)}${e.end && String(e.end).includes('T') ? ' – ' + istTime(e.end) : ''}`;
-    const actions = phone
-      ? `<div class="meet-actions"><button type="button" class="btn-call" data-meet-call="${i}">Call</button><a class="btn-wa" href="${esc(waHref(phone))}" target="_blank" rel="noopener">WhatsApp</a></div>`
-      : '';
-    return `<div class="meet-row${lead ? ' row-link' : ''}"${lead ? ` data-meet-lead="${lead.id}"` : ''}>
+    // Batch 21b: every row gets View info — alongside Call / WhatsApp
+    // on matched rows, and on its own when there is no lead to call.
+    // View info on a matched row opens the lead detail (same as the
+    // row click); on an unmatched row it opens the meeting-info panel.
+    const actions = `<div class="meet-actions">${phone
+      ? `<button type="button" class="btn-call" data-${p}meet-call="${i}">Call</button><a class="btn-wa" href="${esc(waHref(phone))}" target="_blank" rel="noopener">WhatsApp</a>`
+      : ''}<button type="button" class="btn-info" data-${p}meet-info="${i}">View info</button></div>`;
+    return `<div class="meet-row${lead ? ' row-link' : ''}"${lead ? ` data-${p}meet-lead="${lead.id}"` : ''}>
       <div class="meet-info"><strong>${esc(name || e.summary || '(No title)')}</strong>
         <div class="meet-when">${esc(when)}</div>
         ${bits.length ? `<div class="muted">${esc(bits.join(' · '))}</div>` : ''}
@@ -803,9 +823,113 @@ function upcomingMeetingsHtml(meetings, leads, nowMs) {
       </div>${actions}</div>`;
   }).join('');
   const more = meetings.total > meetings.items.length
-    ? `<p class="muted">+${meetings.total - meetings.items.length} more upcoming meeting${meetings.total - meetings.items.length === 1 ? '' : 's'}</p>`
+    ? `<p class="muted">+${meetings.total - meetings.items.length} more ${moreWord} meeting${meetings.total - meetings.items.length === 1 ? '' : 's'}</p>`
     : '';
-  return `<div class="card" data-meetings><h2>Upcoming meetings</h2><div class="meet-list">${rows}</div>${more}</div>`;
+  return `<div class="card" data-meetings><h2>${esc(title)}</h2><div class="meet-list">${rows}</div>${more}</div>`;
+}
+
+// Batch 21b — past meetings. Meets whose END is in the past, within
+// the last 14 days, most recent first, capped at 8 with the full
+// count kept. An in-progress meet (started, not ended) is still
+// upcoming, never past. All-day events are not meets.
+const PAST_MEETINGS_DAYS = 14;
+const PAST_MEETINGS_MAX = 8;
+
+function pastMeetings(events, nowMs, days = PAST_MEETINGS_DAYS, max = PAST_MEETINGS_MAX) {
+  const cutoff = nowMs - days * 86400000;
+  const all = (events || [])
+    .filter((e) => e && e.start && String(e.start).includes('T'))
+    .map((e) => ({ e, s: Date.parse(e.start), en: e.end && String(e.end).includes('T') ? Date.parse(e.end) : Date.parse(e.start) }))
+    .filter((x) => !Number.isNaN(x.s) && !Number.isNaN(x.en) && x.en <= nowMs && x.en > cutoff)
+    .sort((a, b) => b.s - a.s)
+    .map((x) => x.e);
+  return { items: all.slice(0, max), total: all.length };
+}
+
+// Same rows as upcoming — same matching, same buttons, same
+// View-info panel — just a different heading, window and
+// data-attribute prefix.
+function pastMeetingsHtml(meetings, leads, nowMs) {
+  return upcomingMeetingsHtml(meetings, leads, nowMs, { title: 'Past meetings', empty: 'No past meetings', moreWord: 'past', prefix: 'past' });
+}
+
+// Batch 21b — meeting-info panel body (pure). For a meet with no ERP
+// lead, View info opens this in the existing #event-modal: everything
+// the calendar event carries, and nothing else. Person + day/time are
+// always there; calendar, description, attendees, meeting notes and
+// the Meet / Calendar links render only when the event actually has
+// them — never an empty label, never invented data. The live Worker
+// is still v1.0.10 (pre-batch-17), so description / attendees /
+// hangoutLink / attachments may be absent from the live endpoint;
+// with just a title + time the panel is still clean. The description
+// is escaped plain text — formatEventDescription also pulls Cal.com
+// booking fields (Average Order Value …) into a labelled grid when
+// they are present.
+//
+// Meeting notes: one link row per event attachment
+// (ev.attachments[] with title + fileUrl — the "Notes by Gemini"
+// docs the calendar events carry). The working-copy mapEvent does
+// NOT map attachments yet, so the link lights up only once that
+// one-line Worker mapping lands at deploy time — never invent a link
+// when there is none.
+//
+// HOOK (manual link, not built yet): when a team member pastes a
+// notes/transcript link, it will live on the lead as
+// lead.meetingNotesUrl (needs a Worker field — no edit UI in this
+// batch, and never localStorage: per-browser storage is not shared
+// with the team). The panel already renders it when present.
+function meetInfoHtml(ev, nowMs, lead) {
+  const name = meetingPersonName(ev.summary);
+  const when = `${meetDayLabel(ev.start, nowMs)} · ${istTime(ev.start)}${ev.end && String(ev.end).includes('T') ? ' – ' + istTime(ev.end) : ''}`;
+  const attendees = [...new Set((ev.attendees || []).filter((a) => a && !String(a).toLowerCase().endsWith('@group.calendar.google.com')))];
+  const cal = ev.calendarName || (ev.calendarId === 'primary' ? 'Primary' : '');
+  const desc = String(ev.description || '').trim();
+  const noteLinks = [];
+  for (const a of (ev.attachments || [])) {
+    if (a && a.fileUrl) noteLinks.push({ label: a.title || 'Meeting notes', url: a.fileUrl });
+  }
+  if (lead && lead.meetingNotesUrl) noteLinks.push({ label: 'Meeting notes', url: lead.meetingNotesUrl });
+  return `<p><strong>${esc(name || ev.summary || '(No title)')}</strong></p>
+    <p class="muted">${esc(when)}</p>
+    ${cal ? `<p class="muted">Calendar: ${esc(cal)}</p>` : ''}
+    ${desc ? `<div class="event-desc">${formatEventDescription(ev.description)}</div>` : ''}
+    ${attendees.length ? `<h3 class="event-h">Attendees</h3><p>${attendees.map((a) => esc(a)).join('<br>')}</p>` : ''}
+    ${noteLinks.length ? `<h3 class="event-h">Meeting notes</h3>${noteLinks.map((n) => `<p><a href="${esc(n.url)}" target="_blank" rel="noopener">${esc(n.label)}</a></p>`).join('')}` : ''}
+    <div class="modal-actions">
+      ${ev.hangoutLink ? `<a class="btn-primary" href="${esc(ev.hangoutLink)}" target="_blank" rel="noopener">Join Meet</a>` : ''}
+      ${ev.htmlLink ? `<a class="btn-secondary" href="${esc(ev.htmlLink)}" target="_blank" rel="noopener">Open in Google Calendar</a>` : ''}
+    </div>`;
+}
+
+function openMeetInfo(ev, nowMs, lead) {
+  if (!ev) return;
+  document.getElementById('event-modal-title').textContent = meetingPersonName(ev.summary) || ev.summary || '(No title)';
+  document.getElementById('event-modal-body').innerHTML = meetInfoHtml(ev, nowMs, lead);
+  document.getElementById('event-modal').hidden = false;
+}
+
+// Wire one meetings section's buttons. `prefix` is '' for upcoming
+// (data-meet-lead / data-meet-call / data-meet-info) and 'past' for
+// past (data-past-lead / data-past-call / data-past-info). Row click
+// opens the matched lead; Call dials through the confirm; View info
+// opens the lead detail when matched, else the meeting-info panel.
+function bindMeetingButtons(view, meetings, leads, nowMs, prefix = '') {
+  const p = prefix ? prefix + '-' : '';
+  const key = (name) => (prefix ? prefix + name[0].toUpperCase() + name.slice(1) : name);
+  view.querySelectorAll(`[data-${p}meet-lead]`).forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset[key('meetLead')]))));
+  view.querySelectorAll(`[data-${p}meet-call]`).forEach((btn) => btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const lead = matchLeadForMeeting(meetingPersonName(meetings.items[Number(btn.dataset[key('meetCall')])]?.summary), leads);
+    if (lead) confirmAndCall(lead);
+  }));
+  view.querySelectorAll(`[data-${p}meet-info]`).forEach((btn) => btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const item = meetings.items[Number(btn.dataset[key('meetInfo')])];
+    if (!item) return;
+    const lead = matchLeadForMeeting(meetingPersonName(item.summary), leads);
+    if (lead) openLead(lead.id);
+    else openMeetInfo(item, nowMs);
+  }));
 }
 
 async function renderDashboard(view) {
@@ -828,7 +952,12 @@ async function renderDashboard(view) {
     const monthKey = istMonthKey();
     const [cy, cm] = monthKey.split('-').map(Number);
     const nextKey = new Date(Date.UTC(cy, cm, 1)).toISOString().slice(0, 7);
+    // Batch 21b: the past section reaches 14 days back, which can
+    // fall in the previous month (e.g. 28–30 Nov meets seen on 1 Dec)
+    // — fetch that month too.
+    const prevKey = new Date(Date.UTC(cy, cm - 2, 1)).toISOString().slice(0, 7);
     const res = await Promise.allSettled([
+      api(`/api/calendar/google?month=${prevKey}`, 'GET'),
       api(`/api/calendar/google?month=${monthKey}`, 'GET'),
       api(`/api/calendar/google?month=${nextKey}`, 'GET'),
     ]);
@@ -843,6 +972,7 @@ async function renderDashboard(view) {
   if (myToken !== dashRenderToken) return; // superseded by a newer render
   const nowMs = Date.now();
   const meetings = upcomingMeetings(meetEvents, nowMs);
+  const past = pastMeetings(meetEvents, nowMs);
   const periodLeads = allLeads.filter((l) => inPeriod(l.firstContactAt, dashPeriod, nowMs));
   const f = funnelStats(periodLeads);
   const pipeValue = openPipelineValue(periodLeads);
@@ -872,6 +1002,7 @@ async function renderDashboard(view) {
       <div class="period-toggle" role="group" aria-label="Period">${[7, 30, 90].map((n) => `<button class="period-btn ${dashPeriod === n ? 'active' : ''}" data-period="${n}">${n} days</button>`).join('')}</div>
     </div>
     ${upcomingMeetingsHtml(meetings, allLeads, nowMs)}
+    ${pastMeetingsHtml(past, allLeads, nowMs)}
     <div class="kpi-grid kpi-hero">
       <div class="kpi" data-hero="total"><div class="kpi-num" data-hero-total-num>${f.total}</div><div class="kpi-label">Leads</div><div class="muted" data-per-day>${(f.total / dashPeriod).toFixed(1)} per day</div></div>
       <div class="kpi" data-hero="qualified"><div class="kpi-num">${f.qualified}</div><div class="kpi-label">Qualified leads</div><div class="muted">${pctLabel(f.qualifiedPct)} of leads qualify</div></div>
@@ -996,16 +1127,14 @@ async function renderDashboard(view) {
   // Lead rows on the dashboard open the lead — previously these looked
   // clickable (row-link) but had no handler at all.
   view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
-  // Batch 21: upcoming-meeting rows. The row opens the matched lead;
-  // the Call button stops that click and dials through the same
-  // confirm the lead detail uses (never directly). The WhatsApp link
-  // is a plain anchor — no handler needed.
-  view.querySelectorAll('[data-meet-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.meetLead))));
-  view.querySelectorAll('[data-meet-call]').forEach((btn) => btn.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    const lead = matchLeadForMeeting(meetingPersonName(meetings.items[Number(btn.dataset.meetCall)]?.summary), allLeads);
-    if (lead) confirmAndCall(lead);
-  }));
+  // Batch 21: upcoming-meeting rows (and batch 21b past-meeting
+  // rows). The row opens the matched lead; the Call button stops that
+  // click and dials through the same confirm the lead detail uses
+  // (never directly); View info opens the lead detail when matched,
+  // else the meeting-info panel. The WhatsApp link is a plain anchor
+  // — no handler needed.
+  bindMeetingButtons(view, meetings, allLeads, nowMs);
+  bindMeetingButtons(view, past, allLeads, nowMs, 'past');
   // Batch 15: the Dashboard is where staleness is known (d.sync came
   // from /api/dashboard) — highlight the topbar Sync button here so a
   // stale ERP is obvious the moment the Dashboard loads. Batch 17:
