@@ -627,8 +627,17 @@ function fmtINR(n) {
   return '₹' + v.toLocaleString('en-IN');
 }
 // Open deal value: deal values on stages that can still close.
+// Batch 23: a deal is open only while its stage can still close
+// AND the lead itself is not dead — a Disqualified / Lost / Spam
+// lead still sits on dealStage 'New' (the pull's default), so
+// without this the Dashboard counted all 89 leads as "open deals"
+// and their values as pipeline.
+const DEAD_STATUSES = ['Disqualified', 'Lost', 'Spam'];
+function isOpenDeal(l) {
+  return !!l && OPEN_STAGES.includes(l.dealStage) && !DEAD_STATUSES.includes(l.leadStatus);
+}
 function openPipelineValue(leads) {
-  return (leads || []).reduce((a, l) => a + (OPEN_STAGES.includes(l.dealStage) ? (Number(l.dealValue) || 0) : 0), 0);
+  return (leads || []).reduce((a, l) => a + (isOpenDeal(l) ? (Number(l.dealValue) || 0) : 0), 0);
 }
 // Leads → Qualified → Calls booked → Won, with each step as a share
 // of the previous step (— when there is nothing to convert from).
@@ -648,7 +657,7 @@ function sourceStats(leads) {
     const row = map[s] || (map[s] = { source: s, leads: 0, qualified: 0, pipeline: 0 });
     row.leads += 1;
     if (l.leadStatus === 'Qualified') row.qualified += 1;
-    if (OPEN_STAGES.includes(l.dealStage)) row.pipeline += Number(l.dealValue) || 0;
+    if (isOpenDeal(l)) row.pipeline += Number(l.dealValue) || 0;
   }
   return Object.values(map).sort((a, b) => b.pipeline - a.pipeline || b.leads - a.leads);
 }
@@ -1062,9 +1071,19 @@ async function renderDashboard(view) {
   const srcStats = sourceStats(periodLeads);
   const series = dailySeries(periodLeads, dashPeriod, nowMs);
   const totalPipe = srcStats.reduce((a, s) => a + s.pipeline, 0);
-  const openDeals = periodLeads.filter((l) => OPEN_STAGES.includes(l.dealStage)).length;
+  const openDeals = periodLeads.filter(isOpenDeal).length;
   const pctLabel = (p) => (p === null ? '—' : `${p}%`);
-  const k = d.kpis;
+  // Batch 23: the live Worker (v1.0.10) predates the qualified /
+  // aiResponding / waitingOnPartner counts until the 1.0.11 deploy
+  // lands — fall back to the freshly loaded lead list so the new
+  // cards never render "undefined" in the interim. The fallback
+  // counts are all-time, matching the Worker's all-time scope.
+  const k = {
+    ...d.kpis,
+    qualified: d.kpis.qualified ?? allLeads.filter((l) => l.leadStatus === 'Qualified').length,
+    aiResponding: d.kpis.aiResponding ?? allLeads.filter((l) => l.aiStatus === 'AI responding').length,
+    waitingOnPartner: d.kpis.waitingOnPartner ?? allLeads.filter((l) => l.aiStatus === 'Waiting on partner').length,
+  };
   const todayStr = new Date().toISOString().slice(0, 10);
   const dueHtml = (d.dueLeads || []).map((l) => {
     const dueDay = (l.nextFollowUp || '').slice(0, 10);
@@ -1112,11 +1131,14 @@ async function renderDashboard(view) {
     <h2 class="section-h">All KPIs — tap a number to open those leads</h2>
     <div class="kpi-grid">
       <div class="kpi" data-kpi="total"><div class="kpi-num">${k.total}</div><div class="kpi-label">Total leads</div></div>
+      <div class="kpi" data-kpi="qualified"><div class="kpi-num">${k.qualified}</div><div class="kpi-label">Qualified</div></div>
+      <div class="kpi" data-kpi="aiResponding"><div class="kpi-num">${k.aiResponding}</div><div class="kpi-label">AI responding</div></div>
       <div class="kpi hot" data-kpi="hot"><div class="kpi-num">${k.hot}</div><div class="kpi-label">Hot</div></div>
       <div class="kpi" data-kpi="warm"><div class="kpi-num">${k.warm}</div><div class="kpi-label">Warm</div></div>
       <div class="kpi" data-kpi="callBooked"><div class="kpi-num">${k.callBooked}</div><div class="kpi-label">Call booked</div></div>
       <div class="kpi" data-kpi="feeDiscussed"><div class="kpi-num">${k.feeDiscussed}</div><div class="kpi-label">Fee discussed</div></div>
       <div class="kpi" data-kpi="needsHuman"><div class="kpi-num">${k.needsHuman}</div><div class="kpi-label">Needs human reply</div></div>
+      <div class="kpi" data-kpi="waitingOnPartner"><div class="kpi-num">${k.waitingOnPartner}</div><div class="kpi-label">Waiting on partner</div></div>
       <div class="kpi" data-kpi="unassigned"><div class="kpi-num">${k.unassigned}</div><div class="kpi-label">Unassigned</div></div>
       <div class="kpi" data-kpi="followUpsDue"><div class="kpi-num">${k.followUpsDue}</div><div class="kpi-label">Follow-ups due</div></div>
       <div class="kpi" data-kpi="stale"><div class="kpi-num">${k.stale}</div><div class="kpi-label">Stale (3d+)</div></div>
@@ -1145,11 +1167,14 @@ async function renderDashboard(view) {
   // KPI cards open the exactly-filtered Leads view.
   const kpiTarget = {
     total: { view: 'all' },
+    qualified: { view: 'all', status: 'Qualified' },
+    aiResponding: { view: 'all', aiStatus: 'AI responding' },
     hot: { view: 'hot' },
     warm: { view: 'warm' },
     callBooked: { view: 'all', aiStatus: 'Call booked' },
     feeDiscussed: { view: 'all', aiStatus: 'Fee discussed' },
     needsHuman: { view: 'needs-human' },
+    waitingOnPartner: { view: 'all', aiStatus: 'Waiting on partner' },
     unassigned: { view: 'unassigned' },
     followUpsDue: { view: 'due' },
     stale: { view: 'stale' },
