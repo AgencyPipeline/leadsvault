@@ -195,13 +195,7 @@ $('#global-search').addEventListener('input', (e) => {
   else if (e.target.value.trim()) location.hash = '#/leads';
 });
 
-$('#btn-sync').addEventListener('click', async () => {
-  try {
-    const data = await api('/api/sync', 'POST', {});
-    toast(`Sync done: ${data.inserted} new, ${data.updated} updated, ${data.totalLeads} total.${syncPushSuffix(data)}`);
-    route();
-  } catch (e) { toast(e.message); }
-});
+$('#btn-sync').addEventListener('click', () => syncNow());
 
 $('#btn-add-lead').addEventListener('click', () => openAddLead());
 
@@ -356,6 +350,78 @@ function stopSyncStaleTimer() {
 function refreshSyncStale(lastSyncAt) {
   if (lastSyncAt !== undefined) lastKnownSyncAt = lastSyncAt || null;
   applySyncStale(lastKnownSyncAt);
+}
+
+// --- Batch 26: Sync button feedback + in-place refresh ----------------
+// Clicking Sync sheet used to give no feedback while the POST ran, and
+// the "Sync needed" note only refreshed when the Dashboard re-rendered
+// — on any other view the note kept showing the old last-sync time
+// until the next 60-second tick (Monish's screenshot: "Sync needed —
+// last sync 01 Dec 2026, 04:58 pm" after a sync). Now the button shows
+// Syncing… (label + spinner, disabled) while the sync runs; on success
+// the fresh sync status is applied at once (the note updates on every
+// view) and the current view re-renders from fresh data in place —
+// no page reload, no "Loading…" flash (rerenderCurrentView calls the
+// view's render function directly instead of route()). On failure the
+// button is restored and the error is toasted; the note is left as-is
+// (still "Sync needed" when stale — which is true). Double clicks
+// while a sync is in flight are ignored. Purely the frontend button
+// state + refresh; the Worker's pull-then-push sync is unchanged.
+let syncInFlight = false;
+async function syncNow() {
+  const btn = $('#btn-sync');
+  if (!btn || syncInFlight) return;
+  syncInFlight = true;
+  const origLabel = btn.textContent;
+  btn.disabled = true;
+  btn.classList.add('syncing');
+  btn.textContent = 'Syncing…';
+  try {
+    const data = await api('/api/sync', 'POST', {});
+    try {
+      const st = await api('/api/sync-status', 'GET');
+      if (st && st.lastSyncAt) refreshSyncStale(st.lastSyncAt);
+    } catch {}
+    toast(`Sync done: ${data.inserted} new, ${data.updated} updated, ${data.totalLeads} total.${syncPushSuffix(data)}`);
+    await rerenderCurrentView();
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    syncInFlight = false;
+    btn.disabled = false;
+    btn.classList.remove('syncing');
+    btn.textContent = origLabel;
+  }
+}
+
+// Re-render the current view from fresh data without blanking it to
+// "Loading…" and without touching the route — the view's render
+// function replaces its own content when the fetch lands, so the old
+// content stays visible until the fresh content is ready. Mirrors
+// route()'s dispatch; navigation still goes through route().
+async function rerenderCurrentView() {
+  const r = currentRoute();
+  const view = $('#view');
+  if (!view) return;
+  try {
+    if (r === 'dashboard') await renderDashboard(view);
+    else if (r === 'leads') await renderLeads(view);
+    else if (r === 'briefing') await renderBriefing(view);
+    else if (r === 'activity') await renderActivity(view);
+    else if (r === 'pipeline') await renderPipeline(view);
+    else if (r === 'contacts') await renderContacts(view);
+    else if (r === 'activities') await renderActivities(view);
+    else if (r === 'todo') await renderTodo(view);
+    else if (r === 'calendar') await renderCalendar(view);
+    else if (r === 'past-meetings') await renderPastMeetings(view);
+    else if (r === 'reports') await renderReports(view);
+    else if (r === 'team') await renderTeam(view);
+    else if (r === 'settings') await renderSettings(view);
+    else await renderDashboard(view);
+  } catch (e) {
+    if (/Login required/i.test(e.message)) { localStorage.removeItem('lv_token'); localStorage.removeItem('lv_viewer'); showLogin(); return; }
+    view.innerHTML = `<p class="error">${esc(e.message)}</p>`;
+  }
 }
 
 // --- Batch 17: calendar target + 30-minute gap -----------------------
@@ -1857,83 +1923,119 @@ function todoTasksHtml() {
 }
 
 // --- Batch 25: To-do board (task types, not dates) --------------------
+// --- Batch 26: eleven columns — the full organisational process -------
 // The full #/todo view is a Kanban board organised by the TASK the
 // team has to do — not by due date. Columns are the ERP's real
-// workflow stages, never invented values: lead statuses (Follow-up,
-// Qualified), deal stages (Proposal), AI statuses (Waiting on
-// partner, Call booked, Fee discussed). Every card still shows its
-// due date with an overdue / due-today highlight, so urgency is
-// visible inside every column instead of being the columns.
-// "Needs human reply" is deliberately NOT a column: it is a triage
-// flag the AI sets, not a task type the team works through — those
-// leads appear in Follow-ups once the team sets a follow-up on them,
-// and the Leads view already has a Needs-human-reply filter.
-// Discovery call / Negotiation are likewise not columns: they are
-// pipeline stages, already visible on the Pipeline kanban — a lead
-// in those stages appears here when it has a follow-up, a proposal,
-// a pending wait, a booked call or a fee decision outstanding.
-// Team tasks will join the board later as their own lane (cards with
-// data-task); the board container carries data-todo-board for that,
-// but no team-task cards are built here.
+// workflow stages, never invented values: lead statuses (New,
+// Follow-up, Won - Client), deal stages (Discovery call, Proposal,
+// Negotiation, Won), AI statuses (Needs human reply, Waiting on
+// partner, Call booked, Fee discussed, AI responding). Every card
+// still shows its due date with an overdue / due-today highlight, so
+// urgency is visible inside every column instead of being the
+// columns. Team tasks will join the board later as their own lane
+// (cards with data-task); the board container carries
+// data-todo-board for that, but no team-task cards are built here.
+//
+// Not columns, and why:
+// - "Cold / no reply" is a non-response state, not a work stage —
+//   those leads surface in the Leads view's No-response filter, and
+//   a cold lead with leadStatus New still shows in New leads.
+// - "Qualified" has no column of its own: a qualified lead's next
+//   step IS its deal stage (Discovery / Proposal / Negotiation), and
+//   a qualified lead with nothing outstanding has no task to show.
+// - Disqualified / Spam / Lost are terminal, not work — a lead there
+//   only appears when a live AI signal (e.g. Needs human reply)
+//   still claims it, which the team resolves by clearing the signal.
+// - "Contacted" is a lead status nobody uses in the sheet (0 leads)
+//   — not a stage the team works through.
 const TODO_BOARD_COLS = [
+  { stage: 'new', title: 'New leads' },
+  { stage: 'needs-human', title: 'Needs human reply' },
   { stage: 'follow-ups', title: 'Follow-ups' },
-  { stage: 'proposal', title: 'Proposal sent' },
-  { stage: 'pending', title: 'Pending' },
+  { stage: 'discovery', title: 'Discovery call' },
   { stage: 'call-booked', title: 'Call booked' },
+  { stage: 'proposal', title: 'Proposal sent' },
+  { stage: 'negotiation', title: 'Negotiation' },
   { stage: 'fee-discussed', title: 'Fee discussed' },
+  { stage: 'pending', title: 'Pending' },
+  { stage: 'won', title: 'Won' },
   { stage: 'done', title: 'Done' },
 ];
 
 // Pure: which board column a lead belongs in. Precedence is the task
 // type, most specific first: Done (marked done this session) >
-// Waiting on partner > Call booked > Fee discussed > an outstanding
-// follow-up / action > Proposal sent with nothing else outstanding.
+// "Needs human reply" > "Waiting on partner" > "Call booked" >
+// "Fee discussed" > an outstanding follow-up / action >
+// Discovery call > Proposal sent > Negotiation > Won > New.
 // A proposal with a follow-up due sits in Follow-ups (the chase is
 // the task); once the follow-up is done it falls back to Proposal
-// sent (waiting on the decision). A lead in none of these has no
+// sent. A won deal with a live follow-up sits in Follow-ups (the
+// follow-up — e.g. onboarding — is the work); a won deal with
+// nothing outstanding sits in Won. A lead in none of these has no
 // outstanding task and is not on the board.
 function todoBoardColumn(lead, doneIds) {
   if (!lead) return '';
   if (doneIds && doneIds.has(lead.id)) return 'done';
+  if (lead.aiStatus === 'Needs human reply') return 'needs-human';
   if (lead.aiStatus === 'Waiting on partner') return 'pending';
   if (lead.aiStatus === 'Call booked') return 'call-booked';
   if (lead.aiStatus === 'Fee discussed') return 'fee-discussed';
   if (String(lead.nextFollowUp || '').slice(0, 10) || String(lead.nextAction || '') || lead.leadStatus === 'Follow-up') return 'follow-ups';
+  if (lead.dealStage === 'Discovery call') return 'discovery';
   if (lead.dealStage === 'Proposal') return 'proposal';
+  if (lead.dealStage === 'Negotiation') return 'negotiation';
+  if (lead.dealStage === 'Won' || lead.leadStatus === 'Won - Client') return 'won';
+  if (lead.leadStatus === 'New') return 'new';
   return '';
 }
 
-// Pure: the PATCH body a board drag performs. Each move must land
-// the card in the target column under todoBoardColumn — so a move
-// that would leave a higher-precedence signal in place clears it:
-// into Proposal sent completes the follow-up (clears date + action
-// and marks the lead Qualified — a proposal only goes to a qualified
-// lead) and clears a Waiting / Call booked / Fee discussed AI status
-// back to "AI responding"; into Follow-ups does the same AI-status
-// reset (the chase replaces the wait) and sets a follow-up for today
-// when none is set. Into Pending / Call booked / Fee discussed only
-// sets the AI status — it outranks the follow-up and the proposal,
-// so nothing else needs clearing. Into Done clears date + action,
-// exactly as Mark done always did. Returns null for no move.
+// Pure: the PATCH body a board drag performs. Every column's PATCH
+// sets the COMPLETE state for that column — leadStatus, aiStatus,
+// nextFollowUp and nextAction (plus dealStage where the stage IS the
+// column) — so a drag there and back round-trips exactly: the return
+// drag re-asserts the origin column's full state instead of leaving
+// the first move's changes behind (batch 25's partial PATCHes did
+// exactly that — Soham dragged Pending → Follow-ups → Pending came
+// back with Status Follow-up and a follow-up date he never had).
+// The four asserted fields are the round-trip contract; dealStage is
+// set only by the stage columns (New / Needs human reply reset it to
+// New — a fresh lead has no pipeline stage; Discovery / Proposal /
+// Negotiation / Won set their stage) and is otherwise left alone, so
+// a Proposal lead dragged to Follow-ups keeps its Proposal stage.
+// Key order is fixed (leadStatus, aiStatus, dealStage, nextFollowUp,
+// nextAction) so the tests can assert exact bodies.
+//
+// Canonical leadStatus per column, from the live sheet (1 Dec,
+// 91 leads): the four AI-status columns all use 'New' — 18 of 25
+// Needs-human leads are New, 5 of 6 Fee-discussed leads are New,
+// the one Pending lead was New, Call booked is tied 2 New / 2
+// Qualified (the tie breaks to New — it never fires CAPI and never
+// qualifies by accident). The pipeline columns use 'Qualified' —
+// discovery, proposal and negotiation only happen with qualified
+// leads. A drag that moves a lead TO Qualified fires the Worker's
+// CompleteRegistration CAPI event (only if it was not already
+// Qualified); a drag TO Won - Client fires Purchase; dragging away
+// from Qualified sends nothing. All explicit team drags, recorded
+// in the Activity Log.
 function todoDropPatch(target, lead) {
   if (!target || !lead) return null;
-  const waitingAi = ['Waiting on partner', 'Call booked', 'Fee discussed'].includes(lead.aiStatus);
   switch (target) {
     case 'done': return { nextFollowUp: '', nextAction: '' };
-    case 'proposal': {
-      const patch = { dealStage: 'Proposal', leadStatus: 'Qualified', nextFollowUp: '', nextAction: '' };
-      if (waitingAi) patch.aiStatus = 'AI responding';
-      return patch;
-    }
-    case 'pending': return { aiStatus: 'Waiting on partner' };
-    case 'call-booked': return { aiStatus: 'Call booked' };
-    case 'fee-discussed': return { aiStatus: 'Fee discussed' };
+    case 'new': return { leadStatus: 'New', aiStatus: 'AI responding', dealStage: 'New', nextFollowUp: '', nextAction: '' };
+    case 'needs-human': return { leadStatus: 'New', aiStatus: 'Needs human reply', dealStage: 'New', nextFollowUp: '', nextAction: '' };
     case 'follow-ups': {
-      const patch = { leadStatus: 'Follow-up' };
+      const patch = { leadStatus: 'Follow-up', aiStatus: 'AI responding' };
       if (!String(lead.nextFollowUp || '').slice(0, 10)) patch.nextFollowUp = todayIstStr();
-      if (waitingAi) patch.aiStatus = 'AI responding';
+      if (!String(lead.nextAction || '')) patch.nextAction = 'Follow up';
       return patch;
     }
+    case 'discovery': return { leadStatus: 'Qualified', aiStatus: 'AI responding', dealStage: 'Discovery call', nextFollowUp: '', nextAction: '' };
+    case 'call-booked': return { leadStatus: 'New', aiStatus: 'Call booked', nextFollowUp: '', nextAction: '' };
+    case 'proposal': return { leadStatus: 'Qualified', aiStatus: 'AI responding', dealStage: 'Proposal', nextFollowUp: '', nextAction: '' };
+    case 'negotiation': return { leadStatus: 'Qualified', aiStatus: 'AI responding', dealStage: 'Negotiation', nextFollowUp: '', nextAction: '' };
+    case 'fee-discussed': return { leadStatus: 'New', aiStatus: 'Fee discussed', nextFollowUp: '', nextAction: '' };
+    case 'pending': return { leadStatus: 'New', aiStatus: 'Waiting on partner', nextFollowUp: '', nextAction: '' };
+    case 'won': return { leadStatus: 'Won - Client', aiStatus: 'AI responding', dealStage: 'Won', nextFollowUp: '', nextAction: '' };
     default: return null;
   }
 }
@@ -1965,7 +2067,7 @@ function todoBoardCard(l) {
   </div>`;
 }
 
-// Pure HTML for the board: all six columns always render (an empty
+// Pure HTML for the board: all eleven columns always render (an empty
 // column is a workflow stage with nothing in it, not a missing
 // column). Cards sort most urgent first inside a column — overdue,
 // then today, then dated, then undated, then by name.
@@ -2175,7 +2277,7 @@ async function renderTodo(view) {
   await loadLeads();
   await loadTasks();
   view.innerHTML = `<div class="page-head"><h1>To-do</h1>
-    <p class="sub">Follow-ups, proposals, pending and calls — drag a card to move it.</p></div>
+    <p class="sub">New leads, replies, follow-ups, calls, proposals, negotiations and closes — drag a card to move it.</p></div>
     <div data-todo-root></div>`;
   renderTodoInto(view.querySelector('[data-todo-root]'));
 }

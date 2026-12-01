@@ -239,7 +239,18 @@ tr:hover td { background: #fafafa; }
 .modal-head { display: flex; justify-content: space-between; align-items: center; }
 .modal-head h2 { margin: 0; font-size: 19px; }
 .modal-close { background: none; border: none; font-size: 24px; line-height: 1; color: var(--muted); }
-.modal-actions { display: flex; gap: 10px; margin-top: var(--space-4); }
+/* Batch 26 (v34): the meeting-info modal footer (Call / WhatsApp /
+   Join Meet / Open in Google Calendar) used to be a no-wrap row, so
+   at ~390px the four buttons overflowed the modal — and WhatsApp,
+   with no base padding, spilled out of its pill. The row now wraps:
+   Call + WhatsApp share the first row, Join Meet and Open in Google
+   Calendar flow below and grow to fill their rows; Call / WhatsApp
+   get the same 40px minimum height as their siblings so the row
+   stays even. At desktop (~600px modal inner width) all four still
+   fit on one row. */
+.modal-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: var(--space-4); align-items: center; }
+.modal-actions .btn-call, .modal-actions .btn-wa { flex: 1 1 auto; min-height: 40px; }
+.modal-actions .btn-primary, .modal-actions .btn-secondary { flex: 1 1 auto; }
 .modal-actions .btn-primary { width: auto; margin-top: 0; }
 
 /* One-time "What's new" popup (Batch 20). Same look as .modal, but a
@@ -431,6 +442,13 @@ button { touch-action: manipulation; }
 #btn-sync.sync-stale { border-color: var(--amber); background: #fffaf0; color: var(--amber); font-weight: 700; animation: sync-pulse 1.6s ease-in-out infinite; }
 html[data-theme="dark"] #btn-sync.sync-stale { background: #2a2113; border-color: #6b5a2e; }
 @keyframes sync-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(183, 121, 31, .45); } 50% { box-shadow: 0 0 0 6px rgba(183, 121, 31, 0); } }
+/* Batch 26 (v34): the Syncing… state — the button is disabled and
+   shows a spinner while POST /api/sync runs, so a tap always gets
+   visible feedback. */
+#btn-sync.syncing { opacity: .75; cursor: wait; }
+#btn-sync.syncing::after { content: ''; display: inline-block; width: 12px; height: 12px; margin-left: 8px; vertical-align: -1px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: sync-spin .8s linear infinite; }
+@keyframes sync-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { #btn-sync.syncing::after { animation: none; } }
 .sync-stale-note { font-size: 12px; font-weight: 700; color: var(--amber); white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) { #btn-sync.sync-stale { animation: none; } }
 
@@ -465,7 +483,7 @@ html[data-theme="dark"] #btn-sync.sync-stale { background: #2a2113; border-color
 
 /* --- Batch 19 (v23): transactions & notes, tap-to-call, log a call --- */
 .phone-number { font-weight: 600; margin-right: 8px; }
-.btn-call { background: var(--green); color: #fff; border: none; border-radius: 999px; padding: 6px 16px; font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.btn-call { background: var(--green); color: #fff; border: none; border-radius: 999px; padding: 6px 16px; font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; text-align: center; box-sizing: border-box; }
 .btn-call:hover { filter: brightness(1.08); }
 .btn-call:active { transform: scale(0.97); }
 .txn-item .lang-pill { background: var(--accent-soft); color: var(--accent-dark); }
@@ -497,10 +515,17 @@ html[data-theme="dark"] #btn-sync.sync-stale { background: #2a2113; border-color
 .meet-meta { font-size: 13px; margin-top: 2px; }
 .meet-actions { display: flex; gap: 6px; flex-shrink: 0; }
 .meet-actions .btn-call, .meet-actions .btn-wa, .meet-actions .btn-info { min-height: 44px; display: inline-flex; align-items: center; justify-content: center; padding: 8px 12px; font-size: 13px; }
-.btn-wa { background: var(--card); border: 1.5px solid var(--accent); color: var(--accent); border-radius: 999px; font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap; text-decoration: none; }
+/* Batch 26 (v34): .btn-wa used to have NO padding and NO display
+   rule of its own — its padding only came from the .meet-actions
+   scope, so everywhere else (To-do cards, the meeting-info modal
+   footer) the "WhatsApp" text hugged the pill border and visually
+   spilled outside it on both sides. The base rule now carries the
+   same padding + centered inline-flex layout as Call, so the pair
+   renders cleanly wherever it appears. */
+.btn-wa { background: var(--card); border: 1.5px solid var(--accent); color: var(--accent); border-radius: 999px; font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; padding: 8px 14px; text-align: center; box-sizing: border-box; }
 .btn-wa:hover { background: var(--accent-soft); }
 .btn-wa:active { transform: scale(0.97); }
-.btn-info { background: var(--card); border: 1.5px solid var(--line); color: var(--text); border-radius: 999px; font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.btn-info { background: var(--card); border: 1.5px solid var(--line); color: var(--text); border-radius: 999px; font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap; display: inline-flex; align-items: center; justify-content: center; padding: 8px 14px; text-align: center; box-sizing: border-box; }
 .btn-info:hover { border-color: var(--accent); color: var(--accent); }
 .btn-info:active { transform: scale(0.97); }
 /* Batch 21c (v27): the "+N more / Show fewer" toggle under each
@@ -522,7 +547,15 @@ html[data-theme="dark"] #btn-sync.sync-stale { background: #2a2113; border-color
 .todo-card .todo-card-main { display: flex; flex-direction: column; gap: 2px; margin-bottom: 8px; }
 .todo-card .todo-when { margin-bottom: 8px; }
 .todo-card .todo-actions { margin-top: 2px; }
-.todo-card .todo-actions .btn-call, .todo-card .todo-actions .btn-wa, .todo-card .todo-actions .btn-secondary { flex: 1 1 auto; }
+/* Batch 26 (v34): Call + WhatsApp share one row (each grows to fill
+   half — with the base padding both labels fit: "WhatsApp" ≈ 70px
+   text + 28px padding + 3px border ≈ 101px, Call ≈ 60px, in a
+   ~208px card row at desktop and ~278px at 390px); Snooze and Mark
+   done each take a full row of their own. The old rule gave all four
+   flex: 1 1 auto on one wrapping row, so the row broke wherever it
+   broke. */
+.todo-card .todo-actions .btn-call, .todo-card .todo-actions .btn-wa { flex: 1 1 auto; }
+.todo-card .todo-actions .btn-secondary { flex: 1 1 100%; }
 .kanban-col .empty { font-size: 13px; margin: 4px; }
 .todo-panel { margin-top: 22px; }
 .todo-section { margin-bottom: 22px; }
