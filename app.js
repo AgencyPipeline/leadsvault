@@ -704,8 +704,13 @@ const BOOKING_LINK_LINE = "I've shared your details and portfolio with our team.
 //     link / pdf / website), not the bare word "portfolio" ("per
 //     portfolio rule" matches nothing).
 const TICKET_BAR_RUPEES = 100000;
+// Ticket is NOT a bare-keyword pattern any more (batch 28c): a ticket
+// answer is a stated amount, read by parseTicketAmount below. The
+// bare word "ticket" in "asked ticket value" is the team asking the
+// question, not the lead answering it, and must not advance the
+// sequence. Portfolio is likewise not a bare keyword — see
+// hasPortfolioEvidence below (batch 28b).
 const QUAL_EVIDENCE_PATTERNS = {
-  ticket: /ticket|order value|customer value|\baov\b|₹\s*[\d,.]+\s*(lakh|lac|l\b)/i,
   budget: /budget|ad spend|advertising budget|monthly spend/i,
   challenge: /challenge|outbound|biggest.{0,30}acquisition/i,
   ready: /ready to invest|50k|50,?000\s*(per month|\/ ?month|\bpm\b|monthly)/i,
@@ -735,20 +740,38 @@ function rupeesFrom(num, unit) {
   if (u === 'k' || u === 'thousand') return n * 1000;
   return n;
 }
-const AMOUNT_RE = /₹?\s*([\d,.]+)\s*(lakh|lakhs|lac|lacs|l|k|thousand)?\b/i;
-// Find an amount stated as the value of `keywordRe`: the first amount
-// within 60 chars after the keyword, rejected when another step's
-// word or a negation sits between keyword and amount. Returns rupees
-// or null.
+// Batch 28c — an amount is only money when it carries a currency
+// marker (₹, Rs, INR) or a unit (lakh/lac/l/k/thousand). A bare
+// number is a date, a time or a count: "01 Dec" after "ticket" read
+// as ₹1 closed out Aayush Panchal in v36, for a lead with a ₹2.5
+// lakh AOV and a call booked that night. Bare numbers are skipped
+// and the scan keeps looking for a real amount.
+const AMOUNT_RE = /(?:₹|Rs\.?|INR)?\s*([\d,.]+)\s*(lakh|lakhs|lac|lacs|l|k|thousand)?\b/gi;
+function isMoneyAmount(am) {
+  return /^(?:₹|Rs\.?|INR)/i.test(am[0]) || !!am[2];
+}
+// Find an amount stated as the value of `keywordRe`: the first money
+// amount within 60 chars after the keyword, rejected when another
+// step's word or a negation sits between keyword and amount. Returns
+// rupees or null.
 function amountAfter(text, keywordRe) {
   const t = String(text || '');
   const km = keywordRe.exec(t);
   if (!km) return null;
   const after = t.slice(km.index + km[0].length, km.index + km[0].length + 60);
-  const am = AMOUNT_RE.exec(after);
-  if (!am) return null;
-  if (STEP_WORDS_RE.test(after.slice(0, am.index))) return null;
-  return rupeesFrom(am[1], am[2]);
+  AMOUNT_RE.lastIndex = 0;
+  let am;
+  while ((am = AMOUNT_RE.exec(after)) !== null) {
+    // The keyword's own words do not count as "another step" — a
+    // repeated "ticket" before the amount is still ticket context.
+    // Anything else (budget, challenge, a negation) means the amount
+    // belongs to that step, not this one.
+    const guardText = after.slice(0, am.index).replace(new RegExp(keywordRe.source, 'gi'), ' ');
+    if (STEP_WORDS_RE.test(guardText)) return null;
+    if (!isMoneyAmount(am)) continue;
+    return rupeesFrom(am[1], am[2]);
+  }
+  return null;
 }
 function amountBefore(text, keywordRe) {
   const t = String(text || '');
@@ -851,6 +874,13 @@ function qualificationEvidence(l) {
   // answer and blocks the booking gate (batch 28b).
   ev.ticketAmount = parseTicketAmount(answerText);
   ev.ticketBelowBar = ev.ticketAmount !== null && ev.ticketAmount < TICKET_BAR_RUPEES;
+  // Ticket evidence is answer-shaped only (batch 28c): the bare word
+  // "ticket" in "asked ticket value" is the team asking, not the lead
+  // answering. A ticket answer needs a stated amount (see
+  // parseTicketAmount). The Qualified implication below can still
+  // set it, and the negation guard / below-bar rule can still clear
+  // it afterwards.
+  ev.ticket = ev.ticketAmount !== null;
   if (l && l.leadStatus === 'Qualified') { ev.ticket = true; ev.budget = true; ev.challenge = true; ev.ready = true; }
   if (l && l.aiStatus === 'Fee discussed') ev.budget = true;
   // Negation guard: an explicit "never asked" / "not answered" in
