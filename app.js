@@ -677,22 +677,193 @@ const BOOKING_LINK_LINE = "I've shared your details and portfolio with our team.
 // Status-derived evidence: Qualified means the four questions were
 // answered positively (the pre-qualification rule); Fee discussed
 // means budget was talked about.
+// Batch 28b — four guards between the notes and the booking gate.
+// The bare-keyword scan read the team's own meta-notes as answers:
+// Sujal Kadam's correction note ("budget/challenge/₹50k never
+// asked", "booking link sent 21:26 per portfolio rule") matched all
+// five patterns, and his ₹40,000 ticket (below the ₹1L bar) counted
+// as a pass — so the ERP recommended "Send booking link" for the
+// lead where the premature link was the original problem.
+//  1. Question guard — sentences ending in "?" are a question, not
+//     the lead's answer; they are stripped before matching. A "?"
+//     followed by a word character is a URL query string ("?dl=1"),
+//     not a question mark, and is left alone.
+//  2. Negation guard — a note saying a step was "never asked" /
+//     "not answered" / "unanswered" / "awaiting answers" forces that
+//     step to UNANSWERED, unless an answer-shaped record for that
+//     step exists elsewhere in the notes (a stated amount, a
+//     "challenge:" description, "ready to invest"). A written
+//     correction is deliberate human judgment, so it wins over a
+//     bare keyword match and over the status implications below.
+//  3. Below-bar ticket — the ticket amount is parsed when stated; a
+//     ticket below ₹1,00,000 is NOT a positive answer (Monish's
+//     rule: ticket < ₹1L is not positive) and blocks the booking
+//     gate. The recommendation becomes a polite close-out.
+//  4. Portfolio artefact — a shared artefact (a URL, a .pdf/.pptx
+//     filename, or a sharing verb next to portfolio / case study /
+//     link / pdf / website), not the bare word "portfolio" ("per
+//     portfolio rule" matches nothing).
+const TICKET_BAR_RUPEES = 100000;
 const QUAL_EVIDENCE_PATTERNS = {
   ticket: /ticket|order value|customer value|\baov\b|₹\s*[\d,.]+\s*(lakh|lac|l\b)/i,
   budget: /budget|ad spend|advertising budget|monthly spend/i,
   challenge: /challenge|outbound|biggest.{0,30}acquisition/i,
   ready: /ready to invest|50k|50,?000\s*(per month|\/ ?month|\bpm\b|monthly)/i,
-  portfolio: /portfolio|case study|case-study|pptx|\bpdf\b|website/i,
+  // portfolio is NOT a bare-keyword pattern any more — see
+  // hasPortfolioEvidence below (batch 28b).
 };
+// Strip question sentences: a "?" followed by whitespace, a pipe, or
+// end of text is a question mark; the match runs from the last
+// sentence boundary (".", "|", newline) to the "?", so the question
+// and its intro ("AI asked: ...?") go together and any answer after
+// it survives. A "?" followed by a word character (URL query string)
+// is not a question mark and is left alone.
+function stripQuestionSentences(text) {
+  return String(text || '').replace(/[^.|\n]*\?(?=[\s|]|$)/g, '');
+}
+function formatRupees(n) { return '₹' + Number(n).toLocaleString('en-IN'); }
+// Words that belong to another qualification step (or to a negation):
+// an amount found past one of these does not belong to the keyword
+// being measured — "ticket never asked, budget ₹1L" never reads the
+// budget as the ticket.
+const STEP_WORDS_RE = /ticket|order value|customer value|\baov\b|budget|ad spend|challenge|outbound|acquisition|ready|invest|50k|50,?000|portfolio|case[- ]study|never asked|not asked|not answered|unanswered|awaiting/i;
+function rupeesFrom(num, unit) {
+  const n = parseFloat(String(num).replace(/,/g, ''));
+  if (!Number.isFinite(n)) return null;
+  const u = String(unit || '').toLowerCase();
+  if (u === 'lakh' || u === 'lac' || u === 'lakhs' || u === 'lacs' || u === 'l') return n * 100000;
+  if (u === 'k' || u === 'thousand') return n * 1000;
+  return n;
+}
+const AMOUNT_RE = /₹?\s*([\d,.]+)\s*(lakh|lakhs|lac|lacs|l|k|thousand)?\b/i;
+// Find an amount stated as the value of `keywordRe`: the first amount
+// within 60 chars after the keyword, rejected when another step's
+// word or a negation sits between keyword and amount. Returns rupees
+// or null.
+function amountAfter(text, keywordRe) {
+  const t = String(text || '');
+  const km = keywordRe.exec(t);
+  if (!km) return null;
+  const after = t.slice(km.index + km[0].length, km.index + km[0].length + 60);
+  const am = AMOUNT_RE.exec(after);
+  if (!am) return null;
+  if (STEP_WORDS_RE.test(after.slice(0, am.index))) return null;
+  return rupeesFrom(am[1], am[2]);
+}
+function amountBefore(text, keywordRe) {
+  const t = String(text || '');
+  const m = /₹\s*([\d,.]+)\s*(lakh|lakhs|lac|lacs|l|k|thousand)?\b[^.|\n]{0,20}?(?:ticket|order value|customer value|\baov\b)/i.exec(t);
+  if (!m) return null;
+  return rupeesFrom(m[1], m[2]);
+}
+// Parse the stated ticket amount (rupees) when one is written in
+// ticket context. A bare ₹ amount with no ticket keyword is NOT
+// parsed — it could be any figure (a budget, a fee); the old bare
+// pattern still counts a ₹-lakh amount as ticket evidence, but the
+// below-bar judgment needs ticket context.
+function parseTicketAmount(text) {
+  const t = String(text || '');
+  const after = amountAfter(t, /ticket|order value|customer value|\baov\b/i);
+  if (after !== null) return after;
+  const before = amountBefore(t);
+  if (before !== null) return before;
+  // Standalone ₹-lakh amount ("₹5L" with no ticket keyword): only
+  // when no other step's word precedes it in the same segment, so a
+  // budget's ₹1L is never read as the ticket.
+  const m = /₹\s*([\d,.]+)\s*(lakh|lakhs|lac|lacs|l)\b/i.exec(t);
+  if (!m) return null;
+  const segStart = Math.max(t.lastIndexOf('|', m.index), t.lastIndexOf('\n', m.index), t.lastIndexOf(';', m.index)) + 1;
+  if (/budget|challenge|ready|portfolio|50k|never asked|not asked|not answered|unanswered/i.test(t.slice(segStart, m.index))) return null;
+  return rupeesFrom(m[1], m[2]);
+}
+// A shared artefact, not the bare word "portfolio": a URL, a
+// .pdf/.pptx filename, or a sharing verb ("shared", "sent",
+// "attached", "provided") next to portfolio / case study / link /
+// pdf / website. "per portfolio rule" matches none of these — and
+// the booking link is stripped first, so "booking link sent ... per
+// portfolio rule" can never read as a shared portfolio: the link
+// that was sent there is OUR Cal.com link, not the lead's artefact.
+// The verb and the noun must be close, with only small connector
+// words between them ("shared their website", "link shared") — a
+// time stamp or "per" in between ("sent 21:26 per portfolio")
+// breaks the construction.
+function hasPortfolioEvidence(text) {
+  const t = String(text || '')
+    .replace(/booking[- ]link/gi, ' ')
+    .replace(/https?:\/\/cal\.com\S*/gi, ' ');
+  if (/https?:\/\/(?!cal\.com)\S+/i.test(t)) return true;
+  if (/\b(?!cal\.com)[\w-]+\.(com|in|co|io|ai|net|org|dev|app)\b/i.test(t)) return true;
+  if (/\.(pdf|pptx?)\b/i.test(t)) return true;
+  const small = String.raw`(?:(?:a|an|the|their|his|her|its|us|with|me|over|was|is|has|been)\s+){0,3}`;
+  if (new RegExp(`(shared|sent|attached|provided|gave|give|share)\\s+${small}(portfolio|case[- ]study|pdf|pptx?|website|link|deck|brochure)\\b`, 'i').test(t)) return true;
+  if (new RegExp(`(portfolio|case[- ]study|pdf|pptx?|website|link|deck|brochure)\\s+${small}(shared|sent|attached|provided)\\b`, 'i').test(t)) return true;
+  return false;
+}
+// Negation phrases: the question was never put to the lead, or the
+// answer never came back. Scoped per step: the phrase and the step's
+// keyword must be in the same note segment (segments split on "|",
+// ";", newlines and ". " sentence boundaries, so a correction about
+// budget cannot leak into the ticket record, and "₹2.5 lakh" is not
+// split at its decimal point).
+const NEGATION_PHRASES = /never asked|not asked|not answered|never answered|unanswered|awaiting answers?|not yet asked|not yet answered|not been asked|no answer yet/i;
+const NEGATION_KEYWORDS = {
+  ticket: /ticket|order value|customer value|\baov\b/i,
+  budget: /budget|ad spend|advertising budget|monthly spend/i,
+  challenge: /challenge|outbound|acquisition/i,
+  ready: /ready|50k|50,?000|invest/i,
+  portfolio: /portfolio|case[- ]study|website|link/i,
+};
+function negatedSteps(notes) {
+  const out = {};
+  const segments = String(notes || '').split(/[|;\n]+/).flatMap((s) => s.split(/\. +/));
+  for (const seg of segments) {
+    if (!NEGATION_PHRASES.test(seg)) continue;
+    for (const [step, re] of Object.entries(NEGATION_KEYWORDS)) {
+      if (re.test(seg)) out[step] = true;
+    }
+  }
+  return out;
+}
+// Answer-shaped evidence: a record that reads like the lead's
+// answer, not a bare keyword mention. A negation only overrides a
+// bare keyword match — never a real answer.
+function hasAnswerShaped(step, text) {
+  const t = String(text || '');
+  switch (step) {
+    case 'ticket': return parseTicketAmount(t) !== null;
+    case 'budget': return /no budget|no ad budget/i.test(t) || amountAfter(t, /budget|ad spend|advertising budget|monthly spend/i) !== null;
+    case 'challenge': return /challenge\s*[:—–-]/i.test(t) || /challenge[^.|\n]{0,40}(pipeline|outbound|leads|sales|acquisition|customers|growth)/i.test(t);
+    case 'ready': return /ready to invest/i.test(t) || /50,?000\s*(per month|\/ ?month|\bpm\b|monthly)/i.test(t) || /ready[^.|\n]{0,20}50k/i.test(t);
+    case 'portfolio': return hasPortfolioEvidence(t);
+    default: return false;
+  }
+}
 function qualificationEvidence(l) {
   const notes = String((l && l.notes) || '');
+  const answerText = stripQuestionSentences(notes);
   const ev = {};
-  for (const [k, re] of Object.entries(QUAL_EVIDENCE_PATTERNS)) ev[k] = re.test(notes);
+  for (const [k, re] of Object.entries(QUAL_EVIDENCE_PATTERNS)) ev[k] = re.test(answerText);
+  ev.portfolio = hasPortfolioEvidence(answerText);
   // Display-only: "no budget" is an answered budget (none), not an
   // unasked question — the sequence advances, and the note says so.
-  ev.budgetNone = /no budget|no ad budget/i.test(notes);
+  ev.budgetNone = /no budget|no ad budget/i.test(answerText);
+  // Below-bar ticket: a stated amount under ₹1L is not a positive
+  // answer and blocks the booking gate (batch 28b).
+  ev.ticketAmount = parseTicketAmount(answerText);
+  ev.ticketBelowBar = ev.ticketAmount !== null && ev.ticketAmount < TICKET_BAR_RUPEES;
   if (l && l.leadStatus === 'Qualified') { ev.ticket = true; ev.budget = true; ev.challenge = true; ev.ready = true; }
   if (l && l.aiStatus === 'Fee discussed') ev.budget = true;
+  // Negation guard: an explicit "never asked" / "not answered" in
+  // the notes wins over a bare keyword match and over the status
+  // implications above — but never over a real answer. A below-bar
+  // ticket always clears the ticket answer, status or not.
+  const neg = negatedSteps(notes);
+  if (neg.ticket && !hasAnswerShaped('ticket', answerText)) ev.ticket = false;
+  if (neg.budget && !hasAnswerShaped('budget', answerText)) ev.budget = false;
+  if (neg.challenge && !hasAnswerShaped('challenge', answerText)) ev.challenge = false;
+  if (neg.ready && !hasAnswerShaped('ready', answerText)) ev.ready = false;
+  if (neg.portfolio && !hasAnswerShaped('portfolio', answerText)) ev.portfolio = false;
+  if (ev.ticketBelowBar) ev.ticket = false;
   return ev;
 }
 function nextQualStep(ev) {
@@ -756,6 +927,12 @@ function followUpDrafts(l) {
     negotiation: `${hi} let's close the loop on the proposal — tell me what needs to change for us to start, and I'll get the updated plan across to you today.`,
     partner: `${hi} checking in — did you get a chance to speak with your partner about the plan? Happy to answer any questions they had, so you can decide together.`,
     welcome: `${hi} welcome aboard — we're excited to start building your pipeline together. Our team will share the onboarding plan and the first steps shortly, so we can get moving this week.`,
+    // Batch 28b — below-bar close-out: the ticket is already known
+    // and below the ₹1L bar, so the paid offer does not fit whatever
+    // the other answers say. A polite close-out beats dragging the
+    // lead through qualification or ghosting them; the door stays
+    // open if their ticket grows.
+    'below-bar': `${hi} thanks for sharing — with a client value below ₹1 lakh, our plans are built for larger tickets, so we're not the right fit right now. If that grows, we'd love to reconnect.`,
   };
 }
 function nudgeDraft(l, step) {
@@ -771,7 +948,7 @@ function nudgeDraft(l, step) {
 function recommendFollowUp(l) {
   const lead = l || {};
   const ev = qualificationEvidence(lead);
-  const evidenceNote = `On record — ticket ${ev.ticket ? '✓' : '—'} · budget ${ev.budget ? (ev.budgetNone ? 'none' : '✓') : '—'} · challenge ${ev.challenge ? '✓' : '—'} · ₹50k ${ev.ready ? '✓' : '—'} · portfolio ${ev.portfolio ? '✓' : '—'}`;
+  const evidenceNote = `On record — ticket ${ev.ticketBelowBar ? 'below-bar' : ev.ticket ? '✓' : '—'} · budget ${ev.budget ? (ev.budgetNone ? 'none' : '✓') : '—'} · challenge ${ev.challenge ? '✓' : '—'} · ₹50k ${ev.ready ? '✓' : '—'} · portfolio ${ev.portfolio ? '✓' : '—'}`;
   const drafts = followUpDrafts(lead);
   if (DEAD_STATUSES.includes(lead.leadStatus)) {
     return {
@@ -797,6 +974,16 @@ function recommendFollowUp(l) {
   }
   if (lead.aiStatus === 'Fee discussed') {
     return { state: 'fee', label: 'Fee follow-up', note: 'Fees were discussed — confirm budget and timeline, then push to book the call.', draft: drafts.fee, evidence: ev };
+  }
+  // Batch 28b — below-bar ticket: the ticket is already known and
+  // under the ₹1L bar, so the booking gate is closed whatever the
+  // other answers say — never the booking link. This sits after the
+  // stage branches on purpose: a booked call, a proposal, a
+  // negotiation or a fee conversation already exists, so the
+  // stage-specific follow-up wins there; the gate protects the
+  // qualification sequence only.
+  if (ev.ticketBelowBar) {
+    return { state: 'below-bar', label: 'Below ticket bar — polite close-out', note: `Ticket ${formatRupees(ev.ticketAmount)} is below the ₹1 lakh bar, so the paid performance offer does not fit — a polite close-out keeps the door open instead of pushing qualification. ${evidenceNote}`, draft: drafts['below-bar'], evidence: ev };
   }
   if (!lead.leadStatus || !LEAD_STATUSES.includes(lead.leadStatus)) {
     return { state: 'unknown', label: 'Ask ticket value', note: 'Lead status is not recorded, so the next step cannot be determined from the record — asking the first qualification question is the safe default.', draft: drafts.ticket, evidence: ev };
