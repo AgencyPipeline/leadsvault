@@ -536,6 +536,7 @@ async function route() {
     else if (r === 'contacts') await renderContacts(view);
     else if (r === 'activities') await renderActivities(view);
     else if (r === 'calendar') await renderCalendar(view);
+    else if (r === 'past-meetings') await renderPastMeetings(view);
     else if (r === 'reports') await renderReports(view);
     else if (r === 'team') await renderTeam(view);
     else if (r === 'settings') await renderSettings(view);
@@ -813,7 +814,7 @@ function waHref(number) {
 }
 
 // Pure HTML for the section. `meetings` is upcomingMeetings() (or
-// pastMeetings()) output; `leads` is the Dashboard's scoped lead
+// pastMeetings()) output; `leads` is the view's scoped lead
 // list. Rows with a matched lead open it on click; the Call /
 // WhatsApp / View info buttons stop that click. The Call button
 // never dials directly — it goes through confirmAndCall, the same
@@ -983,41 +984,37 @@ function bindMeetingButtons(view, meetings, leads, nowMs, prefix = '') {
 // Batch 21c: wire a meetings section's "+N more / Show fewer"
 // button. `prefix` is '' for upcoming (data-meet-more) and 'past'
 // for past (data-past-meet-more). A tap flips the section's expanded
-// state and re-renders the Dashboard (same cost as the period toggle);
-// the re-render reads meetExpanded, so the expanded list — or the
-// collapsed cap — comes back.
-function bindMeetMoreButtons(view, prefix = '') {
+// state and re-renders the view that owns the section (same cost as
+// the period toggle); the re-render reads meetExpanded, so the
+// expanded list — or the collapsed cap — comes back. `rerender`
+// defaults to the Dashboard; the Past meetings view passes its own.
+function bindMeetMoreButtons(view, prefix = '', rerender) {
   const p = prefix ? prefix + '-' : '';
   const section = prefix || 'upcoming';
+  const redo = rerender || (() => renderDashboard(view).catch((e) => toast(e.message)));
   view.querySelectorAll(`[data-${p}meet-more]`).forEach((btn) => btn.addEventListener('click', () => {
     meetExpanded[section] = !meetExpanded[section];
-    renderDashboard(view).catch((e) => toast(e.message));
+    redo();
   }));
 }
 
-async function renderDashboard(view) {
-  const myToken = ++dashRenderToken;
-  // Pipeline data feeds the Deal funnel card (stage counts + conversions).
-  // The full scoped lead list feeds the period stats (hero KPIs, daily
-  // chart, funnel, sources) — the Worker has no daily-series endpoint
-  // and this is frontend-only by design.
-  const [d, pipe] = await Promise.all([api('/api/dashboard', 'GET'), api('/api/pipeline', 'GET')]);
-  if (myToken !== dashRenderToken) return; // superseded by a newer render
-  const allLeads = await loadLeads(true);
-  if (myToken !== dashRenderToken) return; // superseded by a newer render
-  // Batch 21: upcoming meetings — same Google Calendar endpoint the
-  // Calendar view uses (this month + next month). Best-effort: a
-  // failed fetch renders the empty state, never a broken Dashboard.
-  // The target calendar (Performance Marketing by default) wins when
-  // the server names one; otherwise every returned event counts.
+// Batch 21e: the three-month calendar fetch, shared by the Dashboard
+// (upcoming) and the Past meetings view. Same endpoint the Calendar
+// view uses (this month + next month); the previous month is fetched
+// too because the past view reaches 14 days back (e.g. 28–30 Nov
+// meets seen on 1 Dec). The target calendar (Performance Marketing
+// by default) wins when the server names one; otherwise every
+// returned event counts. Best-effort: a failed fetch returns the
+// empty list, never a broken view.
+// Batch 21c: the three month windows overlap (the Worker widens
+// each by a day) — dedupe by event id at the merge point, before
+// the selectors run, so a meet can never render twice.
+async function fetchMeetEvents() {
   let meetEvents = [];
   try {
     const monthKey = istMonthKey();
     const [cy, cm] = monthKey.split('-').map(Number);
     const nextKey = new Date(Date.UTC(cy, cm, 1)).toISOString().slice(0, 7);
-    // Batch 21b: the past section reaches 14 days back, which can
-    // fall in the previous month (e.g. 28–30 Nov meets seen on 1 Dec)
-    // — fetch that month too.
     const prevKey = new Date(Date.UTC(cy, cm - 2, 1)).toISOString().slice(0, 7);
     const res = await Promise.allSettled([
       api(`/api/calendar/google?month=${prevKey}`, 'GET'),
@@ -1031,18 +1028,31 @@ async function renderDashboard(view) {
       meetEvents.push(...(r.value.events || []));
     }
     if (targetId) meetEvents = meetEvents.filter((e) => !e.calendarId || e.calendarId === targetId);
-    // Batch 21c: the three month windows overlap (the Worker widens
-    // each by a day) — dedupe by event id at the merge point, before
-    // the selectors run, so a meet can never render twice.
     meetEvents = dedupeEvents(meetEvents);
   } catch { meetEvents = []; }
+  return meetEvents;
+}
+
+async function renderDashboard(view) {
+  const myToken = ++dashRenderToken;
+  // Pipeline data feeds the Deal funnel card (stage counts + conversions).
+  // The full scoped lead list feeds the period stats (hero KPIs, daily
+  // chart, funnel, sources) — the Worker has no daily-series endpoint
+  // and this is frontend-only by design.
+  const [d, pipe] = await Promise.all([api('/api/dashboard', 'GET'), api('/api/pipeline', 'GET')]);
+  if (myToken !== dashRenderToken) return; // superseded by a newer render
+  const allLeads = await loadLeads(true);
+  if (myToken !== dashRenderToken) return; // superseded by a newer render
+  // Batch 21: upcoming meetings — same Google Calendar endpoint the
+  // Calendar view uses. Best-effort: a failed fetch renders the empty
+  // state, never a broken Dashboard (see fetchMeetEvents).
+  const meetEvents = await fetchMeetEvents();
   if (myToken !== dashRenderToken) return; // superseded by a newer render
   const nowMs = Date.now();
   // Batch 21c: an expanded section shows the full list (no cap);
   // collapsed, the 8-row cap. The selectors dedupe again, so a
   // doubled input can never double the rows.
   const meetings = upcomingMeetings(meetEvents, nowMs, UPCOMING_MEETINGS_DAYS, meetExpanded.upcoming ? Infinity : UPCOMING_MEETINGS_MAX);
-  const past = pastMeetings(meetEvents, nowMs, PAST_MEETINGS_DAYS, meetExpanded.past ? Infinity : PAST_MEETINGS_MAX);
   const periodLeads = allLeads.filter((l) => inPeriod(l.firstContactAt, dashPeriod, nowMs));
   const f = funnelStats(periodLeads);
   const pipeValue = openPipelineValue(periodLeads);
@@ -1072,7 +1082,6 @@ async function renderDashboard(view) {
       <div class="period-toggle" role="group" aria-label="Period">${[7, 30, 90].map((n) => `<button class="period-btn ${dashPeriod === n ? 'active' : ''}" data-period="${n}">${n} days</button>`).join('')}</div>
     </div>
     ${upcomingMeetingsHtml(meetings, allLeads, nowMs, { expanded: meetExpanded.upcoming, cap: UPCOMING_MEETINGS_MAX })}
-    ${pastMeetingsHtml(past, allLeads, nowMs, { expanded: meetExpanded.past })}
     <div class="kpi-grid kpi-hero">
       <div class="kpi" data-hero="total"><div class="kpi-num" data-hero-total-num>${f.total}</div><div class="kpi-label">Leads</div><div class="muted" data-per-day>${(f.total / dashPeriod).toFixed(1)} per day</div></div>
       <div class="kpi" data-hero="qualified"><div class="kpi-num">${f.qualified}</div><div class="kpi-label">Qualified leads</div><div class="muted">${pctLabel(f.qualifiedPct)} of leads qualify</div></div>
@@ -1197,17 +1206,14 @@ async function renderDashboard(view) {
   // Lead rows on the dashboard open the lead — previously these looked
   // clickable (row-link) but had no handler at all.
   view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
-  // Batch 21: upcoming-meeting rows (and batch 21b past-meeting
-  // rows). The row opens the matched lead; the Call button stops that
-  // click and dials through the same confirm the lead detail uses
-  // (never directly); View info opens the lead detail when matched,
-  // else the meeting-info panel. The WhatsApp link is a plain anchor
-  // — no handler needed.
+  // Batch 21: upcoming-meeting rows. The row opens the matched lead;
+  // the Call button stops that click and dials through the same
+  // confirm the lead detail uses (never directly); View info opens
+  // the lead detail when matched, else the meeting-info panel. The
+  // WhatsApp link is a plain anchor — no handler needed.
   bindMeetingButtons(view, meetings, allLeads, nowMs);
-  bindMeetingButtons(view, past, allLeads, nowMs, 'past');
-  // Batch 21c: the "+N more / Show fewer" toggles for both sections.
+  // Batch 21c: the "+N more / Show fewer" toggle for the section.
   bindMeetMoreButtons(view);
-  bindMeetMoreButtons(view, 'past');
   // Batch 15: the Dashboard is where staleness is known (d.sync came
   // from /api/dashboard) — highlight the topbar Sync button here so a
   // stale ERP is obvious the moment the Dashboard loads. Batch 17:
@@ -1215,6 +1221,24 @@ async function renderDashboard(view) {
   // this view is open, so a tab left open turns amber on its own.
   refreshSyncStale(d.sync && d.sync.lastSyncAt);
   startSyncStaleTimer();
+}
+
+// Batch 21e — Past meetings as their own menu section (route
+// #/past-meetings), not a Dashboard card. Same content as the old
+// card: ended meets, last 14 days, most recent first, deduped,
+// compact rows, same matching and buttons. No KPI/dashboard data is
+// loaded here — just the scoped lead list + the calendar fetch.
+async function renderPastMeetings(view) {
+  const allLeads = await loadLeads(true);
+  const meetEvents = await fetchMeetEvents();
+  const nowMs = Date.now();
+  const past = pastMeetings(meetEvents, nowMs, PAST_MEETINGS_DAYS, meetExpanded.past ? Infinity : PAST_MEETINGS_MAX);
+  view.innerHTML = `
+    <h1>Past meetings</h1>
+    <p class="sub">Meets from the last 14 days, most recent first.</p>
+    ${pastMeetingsHtml(past, allLeads, nowMs, { expanded: meetExpanded.past })}`;
+  bindMeetingButtons(view, past, allLeads, nowMs, 'past');
+  bindMeetMoreButtons(view, 'past', () => renderPastMeetings(view).catch((e) => toast(e.message)));
 }
 
 function leadRow(l) {
