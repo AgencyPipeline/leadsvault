@@ -7,7 +7,7 @@
 <!-- Pre-paint theme: set data-theme before the CSS loads so the page
      never flashes the wrong theme. Default is light. -->
 <script>try{var __lvTheme=localStorage.getItem('lv_theme');if(__lvTheme==='dark')document.documentElement.setAttribute('data-theme','dark');}catch(e){}</script>
-<link rel="stylesheet" href="styles.css?v=27">
+<link rel="stylesheet" href="styles.css?v=28">
 </head>
 <body>
 <div id="app">
@@ -123,9 +123,9 @@
   </div>
 </div>
 
-<!-- One-time "What's new" popup (v23 features). Shown once per browser
+<!-- One-time "What's new" popup (v30 changes). Shown once per browser
      on the first load after login; dismissal is recorded in localStorage
-     (lv-feature-popup-v23) and it never reappears. Deliberately NOT a
+     (lv-feature-popup-v30) and it never reappears. Deliberately NOT a
      generic .modal: the shared modal handlers (backdrop click, Escape,
      [data-close]) hide without recording, so this popup has its own
      classes and its own dismiss handlers — a popup hidden without its
@@ -137,9 +137,11 @@
       <button id="feature-close" class="modal-close" aria-label="Close">×</button>
     </div>
     <ul class="feature-list">
-      <li><strong>Call button</strong> — tap Call on a lead's WhatsApp number to dial them. It always asks for confirmation first, so a stray tap never places a call.</li>
-      <li><strong>Transactions &amp; notes</strong> — record payments, advances, expenses and deal movements with a note on each lead.</li>
-      <li><strong>Log a call</strong> — after a call, record the outcome (Connected / No answer / Busy / Callback requested).</li>
+      <li><strong>Fresh new look</strong> — the whole ERP has a cleaner layout: consistent headers, spacing and buttons on every screen.</li>
+      <li><strong>Upcoming meetings on the Dashboard</strong> — today's and upcoming meets at the top, with Call and WhatsApp buttons.</li>
+      <li><strong>Past meetings in their own menu section</strong> — finished meets now live under "Past meetings" in the sidebar, off the Dashboard.</li>
+      <li><strong>View info on every meeting</strong> — tap View info on any meet to see its details, notes and links.</li>
+      <li><strong>Compact meeting rows</strong> — each meet takes two lines, so more fits on screen.</li>
     </ul>
     <div class="modal-actions">
       <button id="feature-gotit" class="btn-primary">Got it</button>
@@ -150,6 +152,6 @@
 <div id="toast" class="toast" hidden></div>
 
 <script src="config.js?v=13"></script>
-<script src="app.js?v=29"></script>
+<script src="app.js?v=30"></script>
 </body>
 </html>

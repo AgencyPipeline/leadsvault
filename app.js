@@ -273,9 +273,12 @@ function confirmDialog({ title, message, okLabel }) {
   });
 }
 
-// --- "What's new" one-time feature popup (Batch 20) -------------------
-// Announces the v23 features (Call button, Transactions & notes, Log a
-// call) exactly once per browser, on the first load after login.
+// --- "What's new" one-time feature popup (Batch 22) -------------------
+// Announces the v30 changes (redesigned layout, Upcoming meetings on
+// the Dashboard, Past meetings in their own menu section, View info on
+// every meeting, compact meeting rows) exactly once per browser, on
+// the first load after login. New key (lv-feature-popup-v30) so it
+// shows once even for browsers that already dismissed the v23 popup.
 // Dismiss is deliberately boring: either button hides the popup
 // immediately AND records the dismissal in localStorage. There is NO
 // "Later", no reload, no logout, and no way back — once dismissed it
@@ -288,7 +291,7 @@ function confirmDialog({ title, message, okLabel }) {
 // [data-close]) hide without recording, which would let the popup
 // come back after a user had already closed it. Both dismiss buttons
 // go through dismissFeaturePopup() and nothing else hides it.
-const FEATURE_POPUP_KEY = 'lv-feature-popup-v23';
+const FEATURE_POPUP_KEY = 'lv-feature-popup-v30';
 function featurePopupSeen() {
   try { return localStorage.getItem(FEATURE_POPUP_KEY) !== null; }
   catch { return true; } // localStorage broken -> fail open: never show.
@@ -837,7 +840,7 @@ function upcomingMeetingsHtml(meetings, leads, nowMs, opts = {}) {
   const cap = opts.cap || UPCOMING_MEETINGS_MAX;
   const expanded = !!opts.expanded;
   if (!meetings || !meetings.items.length) {
-    return `<div class="card" data-meetings><h2>${esc(title)}</h2><p class="muted">${esc(emptyText)}</p></div>`;
+    return `<div class="card" data-meetings><h2>${esc(title)}</h2><p class="muted empty">${esc(emptyText)}</p></div>`;
   }
   const rows = meetings.items.map((e, i) => {
     const name = meetingPersonName(e.summary);
@@ -1071,8 +1074,8 @@ async function renderDashboard(view) {
       <span class="pill ${overdue ? 'red' : ''}">${overdue ? 'Overdue' : 'Due today'}</span>
       <div class="muted">Follow-up ${esc(dueDay)} · ${esc(l.aiStatus || '')}</div>
     </div>`;
-  }).join('') || '<p class="muted">Nothing due.</p>';
-  const unschedHtml = (d.unscheduledLeads || []).map((l) => leadRow(l)).join('') || '<p class="muted">Everyone has a follow-up set.</p>';
+  }).join('') || '<p class="muted empty">Nothing due.</p>';
+  const unschedHtml = (d.unscheduledLeads || []).map((l) => leadRow(l)).join('') || '<p class="muted empty">Everyone has a follow-up set.</p>';
   view.innerHTML = `
     <div class="dash-head">
       <div>
@@ -1103,8 +1106,8 @@ async function renderDashboard(view) {
       ].map(([label, n, note, target]) => `<div class="funnel-step row-link" data-funnel="${target}"><div class="funnel-row"><span>${label}</span><strong>${n}</strong></div><div class="funnel-track"><div class="funnel-fill" style="width:${f.total ? Math.max(n > 0 ? 3 : 0, Math.round((n / f.total) * 100)) : 0}%"></div></div>${note ? `<div class="muted">${note}</div>` : ''}</div>`).join('')}</div>
     </div>
     <div class="dash-grid">
-      <div class="card"><h2>Leads by source</h2><div class="src-table"><div class="src-head"><span>Source</span><span>Leads</span><span>Qualified</span><span>Pipeline</span></div>${srcStats.map((s) => `<div class="src-row row-link" data-src="${esc(s.source)}"><span>${esc(s.source)}</span><strong>${s.leads}</strong><span>${s.qualified}</span><strong>${fmtINR(s.pipeline)}</strong></div>`).join('') || '<p class="muted">No leads in this period.</p>'}</div></div>
-      <div class="card"><h2>Pipeline by source</h2>${srcStats.filter((s) => s.pipeline > 0).map((s, i) => `<div class="pipe-src"><div class="pipe-src-row"><span>${esc(s.source)}</span><strong>${fmtINR(s.pipeline)} · ${totalPipe ? Math.round((s.pipeline / totalPipe) * 100) : 0}%</strong></div><div class="pipe-track"><div class="pipe-fill pipe-fill-${i % 3}" style="width:${totalPipe ? Math.max(2, Math.round((s.pipeline / totalPipe) * 100)) : 0}%"></div></div></div>`).join('') || '<p class="muted">No pipeline value yet — deal values are still ₹0 for most leads.</p>'}<p class="muted">Pipeline = open deal value by source.</p></div>
+      <div class="card"><h2>Leads by source</h2><div class="src-table"><div class="src-head"><span>Source</span><span>Leads</span><span>Qualified</span><span>Pipeline</span></div>${srcStats.map((s) => `<div class="src-row row-link" data-src="${esc(s.source)}"><span>${esc(s.source)}</span><strong>${s.leads}</strong><span>${s.qualified}</span><strong>${fmtINR(s.pipeline)}</strong></div>`).join('') || '<p class="muted empty">No leads in this period.</p>'}</div></div>
+      <div class="card"><h2>Pipeline by source</h2>${srcStats.filter((s) => s.pipeline > 0).map((s, i) => `<div class="pipe-src"><div class="pipe-src-row"><span>${esc(s.source)}</span><strong>${fmtINR(s.pipeline)} · ${totalPipe ? Math.round((s.pipeline / totalPipe) * 100) : 0}%</strong></div><div class="pipe-track"><div class="pipe-fill pipe-fill-${i % 3}" style="width:${totalPipe ? Math.max(2, Math.round((s.pipeline / totalPipe) * 100)) : 0}%"></div></div></div>`).join('') || '<p class="muted empty">No pipeline value yet — deal values are still ₹0 for most leads.</p>'}<p class="muted">Pipeline = open deal value by source.</p></div>
     </div>
     <h2 class="section-h">All KPIs — tap a number to open those leads</h2>
     <div class="kpi-grid">
@@ -1126,18 +1129,18 @@ async function renderDashboard(view) {
       <div class="card"><h2>No follow-up set (${(d.unscheduledLeads || []).length})</h2>${unschedHtml}</div>
     </div>
     <div class="grid-2">
-      <div class="card"><h2>Funnel (lead status)</h2>${d.funnel.map((f) => `<div class="list-item row-link" data-funnel-status="${esc(f.status)}">${esc(f.status)} — <strong>${f.count}</strong></div>`).join('') || '<p class="muted">No leads yet.</p>'}</div>
-      <div class="card"><h2>Sources</h2>${d.sources.map((s) => `<div class="list-item row-link" data-src="${esc(s.source)}">${esc(s.source)} — <strong>${s.count}</strong></div>`).join('') || '<p class="muted">No leads yet.</p>'}</div>
+      <div class="card"><h2>Funnel (lead status)</h2>${d.funnel.map((f) => `<div class="list-item row-link" data-funnel-status="${esc(f.status)}">${esc(f.status)} — <strong>${f.count}</strong></div>`).join('') || '<p class="muted empty">No leads yet.</p>'}</div>
+      <div class="card"><h2>Sources</h2>${d.sources.map((s) => `<div class="list-item row-link" data-src="${esc(s.source)}">${esc(s.source)} — <strong>${s.count}</strong></div>`).join('') || '<p class="muted empty">No leads yet.</p>'}</div>
     </div>
     <div class="card"><h2>Deal funnel</h2><p class="muted">Count-based conversion between consecutive deal stages. Deal values are not used — most are still ₹0.</p>${FUNNEL_CHAIN.map((stage, i) => {
       const n = (pipe.stages[stage] || []).length;
       const conv = i === 0 ? '' : ` · <span class="muted">from ${esc(FUNNEL_CHAIN[i - 1])}: ${stageConversion(n, (pipe.stages[FUNNEL_CHAIN[i - 1]] || []).length)}</span>`;
       return `<div class="list-item">${esc(stage)} — <strong>${n}</strong>${conv}</div>`;
     }).join('')}</div>
-    <div class="card"><h2>Hot leads — talk first</h2>${d.hotLeads.map((l) => leadRow(l)).join('') || '<p class="muted">No hot leads right now.</p>'}</div>
+    <div class="card"><h2>Hot leads — talk first</h2>${d.hotLeads.map((l) => leadRow(l)).join('') || '<p class="muted empty">No hot leads right now.</p>'}</div>
     <div class="grid-2">
-      <div class="card"><h2>Needs human reply</h2>${(d.needsHumanLeads || []).slice(0, 5).map((l) => leadRow(l)).join('') || '<p class="muted">Nothing waiting.</p>'}</div>
-      <div class="card"><h2>Stale leads (3d+)</h2>${d.staleLeads.map((l) => leadRow(l)).join('') || '<p class="muted">Nothing stale.</p>'}</div>
+      <div class="card"><h2>Needs human reply</h2>${(d.needsHumanLeads || []).slice(0, 5).map((l) => leadRow(l)).join('') || '<p class="muted empty">Nothing waiting.</p>'}</div>
+      <div class="card"><h2>Stale leads (3d+)</h2>${d.staleLeads.map((l) => leadRow(l)).join('') || '<p class="muted empty">Nothing stale.</p>'}</div>
     </div>`;
   // KPI cards open the exactly-filtered Leads view.
   const kpiTarget = {
@@ -1234,8 +1237,8 @@ async function renderPastMeetings(view) {
   const nowMs = Date.now();
   const past = pastMeetings(meetEvents, nowMs, PAST_MEETINGS_DAYS, meetExpanded.past ? Infinity : PAST_MEETINGS_MAX);
   view.innerHTML = `
-    <h1>Past meetings</h1>
-    <p class="sub">Meets from the last 14 days, most recent first.</p>
+    <div class="page-head"><h1>Past meetings</h1>
+    <p class="sub">Meets from the last 14 days, most recent first.</p></div>
     ${pastMeetingsHtml(past, allLeads, nowMs, { expanded: meetExpanded.past })}`;
   bindMeetingButtons(view, past, allLeads, nowMs, 'past');
   bindMeetMoreButtons(view, 'past', () => renderPastMeetings(view).catch((e) => toast(e.message)));
@@ -1527,8 +1530,8 @@ async function renderLeads(view) {
   const pendingCount = leadsCache.filter((l) => l.pendingPush).length;
   const tabs = [['all', 'All'], ['hot', 'Hot'], ['warm', 'Warm'], ['needs-human', 'Needs human reply'], ['unassigned', 'Unassigned'], ['due', 'Follow-ups due'], ['stale', 'Stale'], ['no-response', 'No response'], ['briefs-pending', 'Briefs pending'], ['won', 'Won'], ['prequal', 'Pre-qualify'], ['pending-edits', `Has local edits${pendingCount ? ` (${pendingCount})` : ''}`]];
   view.innerHTML = `
-    <h1>Leads</h1>
-    <p class="sub">${list.length} leads shown · ${leadsCache.length} total</p>
+    <div class="page-head"><h1>Leads</h1>
+    <p class="sub">${list.length} leads shown · ${leadsCache.length} total</p></div>
     <div class="view-tabs">
       ${tabs.map(([v, label]) => `<button class="view-tab ${leadsView === v ? 'active' : ''}" data-view="${v}">${label}</button>`).join('')}
       <button class="view-tab ${leadsMode === 'table' ? 'active' : ''}" data-mode="table">Table</button>
@@ -1757,8 +1760,8 @@ async function renderBriefing(view) {
     fresh.forEach((l) => seen.add(l.id));
     return [title, fresh];
   });
-  view.innerHTML = `<h1>Team Briefing</h1>
-    <p class="sub">What the team is talking to, in priority order. Every lead ends with the same ask: book a discovery call.</p>` +
+  view.innerHTML = `<div class="page-head"><h1>Team Briefing</h1>
+    <p class="sub">What the team is talking to, in priority order. Every lead ends with the same ask: book a discovery call.</p></div>` +
     deduped.map(([title, items]) => `<div class="card"><h2>${esc(title)} (${items.length})</h2>
       ${items.map((l) => `<div class="list-item row-link${isNewLead(l) ? ' is-new' : ''}" data-lead="${l.id}">
         <strong>${esc(l.fullName || 'No name')}</strong>${isNewLead(l) ? ' ' + newBadgeHtml() : ''} · ${esc(l.whatsappNumber)} ${pillFor(l.tier)}
@@ -1776,8 +1779,8 @@ async function renderBriefing(view) {
 async function renderActivity(view, limit = 100) {
   const data = await api(`/api/activity-log?limit=${limit}`, 'GET');
   const entries = data.entries || [];
-  view.innerHTML = `<h1>Activity Log</h1>
-    <p class="sub">Every lead, activity and team change, newest first. An entry keeps the lead's number even after the lead is deleted.</p>
+  view.innerHTML = `<div class="page-head"><h1>Activity Log</h1>
+    <p class="sub">Every lead, activity and team change, newest first. An entry keeps the lead's number even after the lead is deleted.</p></div>
     <div class="card">${entries.map((e) => {
       const lead = e.lead_id
         ? `<span class="row-link" data-lead="${e.lead_id}" style="cursor:pointer;color:var(--accent);">${esc(e.lead_number || '#' + e.lead_id)}</span>`
@@ -1824,8 +1827,8 @@ async function renderPipeline(view) {
   const total = Object.values(data.stages).reduce((a, b) => a + b.length, 0);
   const value = Object.values(data.stages).flat().reduce((a, l) => a + (l.dealValue || 0), 0);
   view.innerHTML = `
-    <h1>Pipeline</h1>
-    <p class="sub">${total} deals · ₹${value.toLocaleString('en-IN')} total value. Drag a card to another column, or change its stage on the card.</p>
+    <div class="page-head"><h1>Pipeline</h1>
+    <p class="sub">${total} deals · ₹${value.toLocaleString('en-IN')} total value. Drag a card to another column, or change its stage on the card.</p></div>
     <div class="kanban-nav-row">
       <span class="muted">Drag a card to another column to move it · on mobile, press and hold a card to drag</span>
       <span class="kanban-nav-btns">
@@ -1864,7 +1867,7 @@ async function renderPipeline(view) {
 // --- Contacts --------------------------------------------------------
 async function renderContacts(view) {
   const data = await api('/api/contacts', 'GET');
-  view.innerHTML = `<h1>Contacts</h1><p class="sub">Grouped by business.</p>` +
+  view.innerHTML = `<div class="page-head"><h1>Contacts</h1><p class="sub">Grouped by business.</p></div>` +
     data.contacts.map((g) => `<div class="card"><h2>${esc(g.business)} (${g.leads.length})</h2>
       ${g.leads.map((l) => leadRow(l)).join('')}</div>`).join('');
   view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
@@ -1890,7 +1893,7 @@ async function renderActivities(view) {
       ${isPrequal ? '' : `<button class="btn-link" data-del-act="${a.id}" style="margin-left:auto;">Delete</button>`}
     </div>`;
   };
-  view.innerHTML = `<h1>Activities</h1><p class="sub">Tasks, calls and follow-ups.</p>
+  view.innerHTML = `<div class="page-head"><h1>Activities</h1><p class="sub">Tasks, calls and follow-ups.</p></div>
     ${isPrequal ? '' : `<div class="card"><h2>Add activity</h2>
       <div class="form-grid">
         <div>${fieldRow('Title', '<input id="act-title" placeholder="Call Kate about the discovery call">')}</div>
@@ -2356,7 +2359,7 @@ async function renderCalendar(view) {
   const monthLabel = new Date(Date.UTC(y, m - 1, 1)).toLocaleString('en-IN', { month: 'long', year: 'numeric', timeZone: 'UTC' });
   const todayKey = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
   const hasAnything = shownEvents.length > 0 || days.length > 0;
-  view.innerHTML = `<h1>Calendar — ${esc(monthLabel)}</h1><p class="sub">Follow-ups and activities by due date.</p>
+  view.innerHTML = `<div class="page-head"><h1>Calendar — ${esc(monthLabel)}</h1><p class="sub">Follow-ups and activities by due date.</p></div>
     <div class="view-tabs">
       <button class="view-tab" id="cal-prev">← Previous month</button>
       <button class="view-tab" id="cal-today">This month</button>
@@ -2434,7 +2437,7 @@ async function openGoogleEventForm(view, calCtx) {
 async function renderReports(view) {
   const r = await api('/api/reports', 'GET');
   const section = (title, items) => `<div class="card"><h2>${title}</h2>${items.map((i) => `<div class="list-item">${esc(i.label)} — <strong>${i.count}</strong></div>`).join('') || '<p class="muted">No data.</p>'}</div>`;
-  view.innerHTML = `<h1>Reports</h1><p class="sub">Campaign window: 26 Nov 2026 onwards.</p>
+  view.innerHTML = `<div class="page-head"><h1>Reports</h1><p class="sub">Campaign window: 26 Nov 2026 onwards.</p></div>
     <div class="grid-2">
       ${section('By source', r.bySource)}
       ${section('By need', r.byNeed)}
@@ -2457,7 +2460,7 @@ async function renderReports(view) {
 async function renderTeam(view) {
   const data = await api('/api/team', 'GET');
   const superadmin = isSuperadmin();
-  view.innerHTML = `<h1>Team</h1><p class="sub">Only Admin and Superadmin see this. Closers log in with their email + code and see only their own assigned leads; pre-qualifiers see only the unassigned queue and can only mark leads Qualified / Not qualified. <strong>Only a Superadmin can assign or change roles</strong> — promote someone to Admin, demote an Admin, assign Manager / Closer / Pre-qualifier, or create and remove Superadmins. An Admin adds members as Closer and cannot touch Superadmins.</p>
+  view.innerHTML = `<div class="page-head"><h1>Team</h1><p class="sub">Only Admin and Superadmin see this. Closers log in with their email + code and see only their own assigned leads; pre-qualifiers see only the unassigned queue and can only mark leads Qualified / Not qualified. <strong>Only a Superadmin can assign or change roles</strong> — promote someone to Admin, demote an Admin, assign Manager / Closer / Pre-qualifier, or create and remove Superadmins. An Admin adds members as Closer and cannot touch Superadmins.</p></div>
     <div class="card"><h2>Add team member</h2>
       <div class="form-grid">
         <div>${fieldRow('Name', '<input id="tm-name">')}</div>
@@ -2525,7 +2528,7 @@ async function renderSettings(view) {
   // at once — renderSettings re-fetches the status after every sync,
   // so this line also covers the post-sync re-check.
   refreshSyncStale(sync.lastSyncAt);
-  view.innerHTML = `<h1>Settings</h1><p class="sub">Sync status and data quality.</p>
+  view.innerHTML = `<div class="page-head"><h1>Settings</h1><p class="sub">Sync status and data quality.</p></div>
     <div class="card"><h2>Sheet sync</h2>
       <p>Spreadsheet: <strong>${esc(sync.spreadsheetId || 'not configured')}</strong></p>
       <p>Last sync: <strong>${sync.lastSyncAt ? fmtDate(sync.lastSyncAt) : 'never'}</strong></p>
