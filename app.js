@@ -116,6 +116,10 @@ async function showApp() {
   // A pre-qualifier opens straight onto their queue (unassigned leads).
   if (v && v.role === 'Pre-qualifier') leadsView = 'prequal';
   route();
+  // First load after login: show the one-time "What's new" popup if
+  // this browser has never dismissed it. Never on the login screen —
+  // showApp only runs after a successful login.
+  maybeShowFeaturePopup();
 }
 
 $('#btn-request-code').addEventListener('click', async () => {
@@ -268,6 +272,40 @@ function confirmDialog({ title, message, okLabel }) {
     if (cancelBtn && cancelBtn.focus) cancelBtn.focus();
   });
 }
+
+// --- "What's new" one-time feature popup (Batch 20) -------------------
+// Announces the v23 features (Call button, Transactions & notes, Log a
+// call) exactly once per browser, on the first load after login.
+// Dismiss is deliberately boring: either button hides the popup
+// immediately AND records the dismissal in localStorage. There is NO
+// "Later", no reload, no logout, and no way back — once dismissed it
+// never shows again in this browser.
+//
+// A previous version-update popup did the opposite (its dismiss didn't
+// work and it logged users out), so this one is built to not repeat
+// it: the popup is NOT a generic .modal and its buttons do NOT use
+// [data-close] — the shared modal handlers (backdrop click, Escape,
+// [data-close]) hide without recording, which would let the popup
+// come back after a user had already closed it. Both dismiss buttons
+// go through dismissFeaturePopup() and nothing else hides it.
+const FEATURE_POPUP_KEY = 'lv-feature-popup-v23';
+function featurePopupSeen() {
+  try { return localStorage.getItem(FEATURE_POPUP_KEY) !== null; }
+  catch { return true; } // localStorage broken -> fail open: never show.
+}
+function dismissFeaturePopup() {
+  try { localStorage.setItem(FEATURE_POPUP_KEY, '1'); } catch {}
+  const modal = $('#feature-modal');
+  if (modal) modal.hidden = true;
+}
+function maybeShowFeaturePopup() {
+  if (featurePopupSeen()) return;
+  const modal = $('#feature-modal');
+  if (!modal) return;
+  modal.hidden = false;
+}
+$('#feature-gotit').addEventListener('click', dismissFeaturePopup);
+$('#feature-close').addEventListener('click', dismissFeaturePopup);
 
 // --- Stale-sync highlight (Batch 15) ---------------------------------
 // The ERP only updates when someone clicks Sync, so a stale last-sync

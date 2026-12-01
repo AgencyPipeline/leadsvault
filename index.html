@@ -7,7 +7,7 @@
 <!-- Pre-paint theme: set data-theme before the CSS loads so the page
      never flashes the wrong theme. Default is light. -->
 <script>try{var __lvTheme=localStorage.getItem('lv_theme');if(__lvTheme==='dark')document.documentElement.setAttribute('data-theme','dark');}catch(e){}</script>
-<link rel="stylesheet" href="styles.css?v=22">
+<link rel="stylesheet" href="styles.css?v=23">
 </head>
 <body>
 <div id="app">
@@ -122,9 +122,33 @@
   </div>
 </div>
 
+<!-- One-time "What's new" popup (v23 features). Shown once per browser
+     on the first load after login; dismissal is recorded in localStorage
+     (lv-feature-popup-v23) and it never reappears. Deliberately NOT a
+     generic .modal: the shared modal handlers (backdrop click, Escape,
+     [data-close]) hide without recording, so this popup has its own
+     classes and its own dismiss handlers — a popup hidden without its
+     dismissal recorded is exactly the bug the old update popup had. -->
+<div id="feature-modal" class="feature-modal" hidden role="dialog" aria-modal="true" aria-labelledby="feature-title">
+  <div class="feature-card">
+    <div class="feature-head">
+      <h2 id="feature-title">What's new</h2>
+      <button id="feature-close" class="modal-close" aria-label="Close">×</button>
+    </div>
+    <ul class="feature-list">
+      <li><strong>Call button</strong> — tap Call on a lead's WhatsApp number to dial them. It always asks for confirmation first, so a stray tap never places a call.</li>
+      <li><strong>Transactions &amp; notes</strong> — record payments, advances, expenses and deal movements with a note on each lead.</li>
+      <li><strong>Log a call</strong> — after a call, record the outcome (Connected / No answer / Busy / Callback requested).</li>
+    </ul>
+    <div class="modal-actions">
+      <button id="feature-gotit" class="btn-primary">Got it</button>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast" hidden></div>
 
 <script src="config.js?v=13"></script>
-<script src="app.js?v=23"></script>
+<script src="app.js?v=24"></script>
 </body>
 </html>
