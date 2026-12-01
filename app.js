@@ -650,6 +650,225 @@ function talkTrackFor(l) {
   if (l.aiStatus === 'Call booked') return `Confirm the call slot with ${name}, then run the discovery call and map their funnel.`;
   return `Open on what ${name} said they need, confirm budget and timeline early, and push to book the discovery call.`;
 }
+
+// --- Batch 28: recommended follow-up ----------------------------------
+// The ERP NEVER sends a message from Monish's WhatsApp session. It
+// recommends the next message; the team member copies it (or opens
+// wa.me) and sends it from their own WhatsApp. Nothing here calls a
+// send endpoint, and there is no auto-send path anywhere in this
+// feature — the handoff is a Copy button plus a wa.me deep link.
+// Drafts follow the Meta agent instructions: 30–35 words, no emojis,
+// English, performance-marketer voice, and the Cal.com booking-link
+// line ONLY when all four qualification answers are positive AND a
+// case study/portfolio is on record (Monish's 30 Nov rule).
+
+// The booking-link line is instruction 5 of the Meta agent, verbatim
+// — it is the only draft that carries the Cal.com link, and it is
+// only recommended once the full qualification gate has passed.
+const BOOKING_LINK_LINE = "I've shared your details and portfolio with our team. To get started, you can also pick a time for a discovery call here: https://cal.com/agency-pipeline/30min. Someone will be with you shortly.";
+
+// Qualification evidence is read ONLY from the team's notes. Two
+// things are deliberately NOT treated as evidence:
+// - lastAiMessage is the AI's own question, not the lead's answer —
+//   a lead whose last AI message asks the ticket question has NOT
+//   answered it.
+// - the brief echoes the ad source ("came in via ₹2Lakh+ ad"), which
+//   would fake a ticket answer for every ad lead.
+// Status-derived evidence: Qualified means the four questions were
+// answered positively (the pre-qualification rule); Fee discussed
+// means budget was talked about.
+const QUAL_EVIDENCE_PATTERNS = {
+  ticket: /ticket|order value|customer value|\baov\b|₹\s*[\d,.]+\s*(lakh|lac|l\b)/i,
+  budget: /budget|ad spend|advertising budget|monthly spend/i,
+  challenge: /challenge|outbound|biggest.{0,30}acquisition/i,
+  ready: /ready to invest|50k|50,?000\s*(per month|\/ ?month|\bpm\b|monthly)/i,
+  portfolio: /portfolio|case study|case-study|pptx|\bpdf\b|website/i,
+};
+function qualificationEvidence(l) {
+  const notes = String((l && l.notes) || '');
+  const ev = {};
+  for (const [k, re] of Object.entries(QUAL_EVIDENCE_PATTERNS)) ev[k] = re.test(notes);
+  // Display-only: "no budget" is an answered budget (none), not an
+  // unasked question — the sequence advances, and the note says so.
+  ev.budgetNone = /no budget|no ad budget/i.test(notes);
+  if (l && l.leadStatus === 'Qualified') { ev.ticket = true; ev.budget = true; ev.challenge = true; ev.ready = true; }
+  if (l && l.aiStatus === 'Fee discussed') ev.budget = true;
+  return ev;
+}
+function nextQualStep(ev) {
+  if (!ev.ticket) return 'ticket';
+  if (!ev.budget) return 'budget';
+  if (!ev.challenge) return 'challenge';
+  if (!ev.ready) return 'ready';
+  if (!ev.portfolio) return 'portfolio';
+  return 'booking';
+}
+// The AI has really spoken to this lead (not just the ad-start notice
+// or an unreadable-message placeholder). Mirrors the server's
+// cleanMessage in worker/src/scoring.js.
+function hasRealAiMessage(l) {
+  const msg = String((l && l.lastAiMessage) || '').trim();
+  if (!msg) return false;
+  if (/^This chat started from an ad on Meta/i.test(msg)) return false;
+  if (/version of WhatsApp Web doesn't support it/i.test(msg)) return false;
+  return true;
+}
+// Silent after the AI's last message: no reply to re-engage. A lead
+// the AI never messaged is NOT silent — they are brand-new.
+function isSilentLead(l) {
+  return (l && l.briefFlag === 'No response yet') || (l && l.leadStatus === 'No Response') || (l && l.aiStatus === 'Cold / no reply');
+}
+function followUpHi(l) {
+  const first = String((l && l.fullName) || '').trim().split(/\s+/)[0];
+  return first ? `Hi ${first},` : 'Hi,';
+}
+// One question sentence per qualification step, used by the nudge
+// drafts (the plain drafts carry their own fuller wording).
+const QUAL_QUESTIONS = {
+  ticket: 'What is the typical value of a new customer for your business?',
+  budget: 'What monthly advertising budget are you prepared to invest to acquire new customers?',
+  challenge: 'What is your biggest customer acquisition challenge right now so we can target the fix?',
+  ready: 'Are you ready to invest ₹50,000 or more per month if the strategy fits?',
+  portfolio: 'Could you share a case study or portfolio link for our team to review?',
+};
+const QUAL_STEP_LABELS = {
+  ticket: 'Ask ticket value',
+  budget: 'Ask budget',
+  challenge: 'Ask challenge',
+  ready: 'Ask ₹50k readiness',
+  portfolio: 'Ask for portfolio',
+};
+// Every draft is 30–35 words with a one-word first name (a nameless
+// lead loses one word — "Hi," instead of "Hi Name," — and still
+// lands in range). No emojis anywhere.
+function followUpDrafts(l) {
+  const hi = followUpHi(l);
+  return {
+    ticket: `${hi} we're Agency Pipeline — we help B2B firms bring in qualified leads and strengthen their pipeline. What is the typical value of a new customer for your business?`,
+    budget: `${hi} thanks for sharing that — with your ticket size, the next step is sizing the plan. What monthly advertising budget are you prepared to invest to acquire new customers?`,
+    challenge: `${hi} noted on the budget — that gives us room to build a solid plan around your goals. What is your biggest customer acquisition challenge right now so we can target the fix?`,
+    ready: `${hi} thanks — your challenge is exactly what our system is built to fix. Are you ready to invest ₹50,000 or more per month in performance marketing if the strategy fits your business?`,
+    portfolio: `${hi} thanks — you're a strong fit for what we do. Could you share a case study, portfolio or website link so our team can review it before the discovery call?`,
+    booking: BOOKING_LINK_LINE,
+    preCall: `${hi} looking forward to our discovery call. Could you share where you're based and what a typical project is worth, so we can come prepared with a plan for you?`,
+    fee: `${hi} picking up on the fee discussion — once we lock the budget and timeline, we can start building your pipeline. Shall we book the discovery call this week?`,
+    proposal: `${hi} checking in on the proposal we sent — happy to walk through the plan and numbers on a quick call. What time works for you this week to go over it?`,
+    negotiation: `${hi} let's close the loop on the proposal — tell me what needs to change for us to start, and I'll get the updated plan across to you today.`,
+    partner: `${hi} checking in — did you get a chance to speak with your partner about the plan? Happy to answer any questions they had, so you can decide together.`,
+    welcome: `${hi} welcome aboard — we're excited to start building your pipeline together. Our team will share the onboarding plan and the first steps shortly, so we can get moving this week.`,
+  };
+}
+function nudgeDraft(l, step) {
+  return `${followUpHi(l)} following up — we help B2B firms turn cold traffic into qualified opportunities with ads and funnels. ${QUAL_QUESTIONS[step]}`;
+}
+// Pure: the recommendation for a lead, recomputed from the record on
+// every call — openLead and the To-do renders call it fresh each
+// time, so a drag or an edit can never leave a stale draft on
+// screen. Returns { state, label, note, draft } — draft is null when
+// no follow-up should be sent. Precedence: dead statuses first, then
+// the most specific live state (call booked / partner / proposal /
+// negotiation / fee), then the qualification sequence.
+function recommendFollowUp(l) {
+  const lead = l || {};
+  const ev = qualificationEvidence(lead);
+  const evidenceNote = `On record — ticket ${ev.ticket ? '✓' : '—'} · budget ${ev.budget ? (ev.budgetNone ? 'none' : '✓') : '—'} · challenge ${ev.challenge ? '✓' : '—'} · ₹50k ${ev.ready ? '✓' : '—'} · portfolio ${ev.portfolio ? '✓' : '—'}`;
+  const drafts = followUpDrafts(lead);
+  if (DEAD_STATUSES.includes(lead.leadStatus)) {
+    return {
+      state: 'none', label: 'No follow-up',
+      note: `No follow-up recommended — this lead is ${lead.leadStatus}${lead.reason ? ` (${lead.reason})` : ''}. The team already worked this lead; messaging again would re-open a closed thread.`,
+      draft: null, evidence: ev,
+    };
+  }
+  if (lead.leadStatus === 'Won - Client') {
+    return { state: 'welcome', label: 'Welcome message', note: 'Won client — send a short welcome, then move to onboarding.', draft: drafts.welcome, evidence: ev };
+  }
+  if (lead.aiStatus === 'Call booked' || lead.dealStage === 'Discovery call') {
+    return { state: 'pre-call', label: 'Pre-call message', note: 'A call is booked — confirm the slot and ask what to prepare.', draft: drafts.preCall, evidence: ev };
+  }
+  if (lead.aiStatus === 'Waiting on partner') {
+    return { state: 'partner', label: 'Partner check-in', note: 'They are waiting on their partner — a polite check-in keeps the call on the table.', draft: drafts.partner, evidence: ev };
+  }
+  if (lead.dealStage === 'Proposal') {
+    return { state: 'proposal', label: 'Proposal follow-up', note: 'A proposal is out — check in and offer to walk through it.', draft: drafts.proposal, evidence: ev };
+  }
+  if (lead.dealStage === 'Negotiation') {
+    return { state: 'negotiation', label: 'Negotiation close', note: 'In negotiation — ask what needs to change to start.', draft: drafts.negotiation, evidence: ev };
+  }
+  if (lead.aiStatus === 'Fee discussed') {
+    return { state: 'fee', label: 'Fee follow-up', note: 'Fees were discussed — confirm budget and timeline, then push to book the call.', draft: drafts.fee, evidence: ev };
+  }
+  if (!lead.leadStatus || !LEAD_STATUSES.includes(lead.leadStatus)) {
+    return { state: 'unknown', label: 'Ask ticket value', note: 'Lead status is not recorded, so the next step cannot be determined from the record — asking the first qualification question is the safe default.', draft: drafts.ticket, evidence: ev };
+  }
+  const step = nextQualStep(ev);
+  if (step === 'booking') {
+    return { state: 'booking-link', label: 'Send booking link', note: 'All four qualification answers and a portfolio are on record — the booking link can go now (Meta instruction 5).', draft: drafts.booking, evidence: ev };
+  }
+  if (!hasRealAiMessage(lead)) {
+    return { state: 'ask-' + step, label: QUAL_STEP_LABELS[step], note: `Brand-new lead — the AI has not messaged them yet. First message: greeting + ${QUAL_STEP_LABELS[step].toLowerCase()}. ${evidenceNote}`, draft: drafts[step], evidence: ev };
+  }
+  if (isSilentLead(lead)) {
+    return { state: 'nudge-' + step, label: 'Nudge — ' + QUAL_STEP_LABELS[step].toLowerCase(), note: `No reply yet — a short re-engagement that re-asks the next question. ${evidenceNote}`, draft: nudgeDraft(lead, step), evidence: ev };
+  }
+  return { state: 'ask-' + step, label: QUAL_STEP_LABELS[step], note: `Next question in the qualification sequence. ${evidenceNote}`, draft: drafts[step], evidence: ev };
+}
+// Short label for the To-do card hint (one muted line, no draft text
+// on the card — the full draft lives in the lead detail).
+function todoFollowUpLabel(l) { return recommendFollowUp(l).label; }
+// Pure HTML for the lead-detail section. Copy + wa.me only; there is
+// deliberately no send button and no API call in this section.
+function followUpSectionHtml(l) {
+  const rec = recommendFollowUp(l);
+  if (!rec.draft) {
+    return `<div class="card followup-rec"><h3>Recommended follow-up</h3>
+      <p><strong>${esc(rec.label)}</strong></p>
+      <p class="muted">${esc(rec.note)}</p>
+      <p class="muted">Nothing to send — the team sends follow-ups from their own WhatsApp when they choose to.</p></div>`;
+  }
+  const wa = waHrefWithText(l.whatsappNumber, rec.draft);
+  return `<div class="card followup-rec"><h3>Recommended follow-up</h3>
+    <p><strong>${esc(rec.label)}</strong> <span class="muted">— ${esc(rec.note)}</span></p>
+    <p class="followup-draft">${esc(rec.draft)}</p>
+    <div class="modal-actions">
+      <button class="btn-secondary" id="lm-copy-followup" type="button">Copy message</button>
+      ${wa ? `<a class="btn-wa" href="${esc(wa)}" target="_blank" rel="noopener">Open in WhatsApp</a>` : '<span class="muted">No WhatsApp number on this lead.</span>'}
+    </div>
+    <p class="muted">Suggestion only — nothing is sent from here. Copy it or open WhatsApp and send it from your own WhatsApp.</p></div>`;
+}
+// Pure: wa.me link with the draft pre-filled (same +91 rule as
+// waHref). The whole draft is one URL-encoded text param, so a link
+// inside the draft (the Cal.com URL) stays inside the message.
+function waHrefWithText(number, text) {
+  const base = waHref(number);
+  if (!base) return '';
+  return base + '?text=' + encodeURIComponent(text || '');
+}
+// Copy the recommended draft to the clipboard. Returns true on
+// success; false when the browser offers no clipboard (the team can
+// still select the text by hand — the draft is on screen).
+async function copyFollowUpDraft(text) {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      toast('Message copied.');
+      return true;
+    }
+  } catch (_) { /* fall through to the textarea fallback */ }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    toast('Message copied.');
+    return true;
+  } catch (_) {
+    toast('Copy failed — select the text manually.');
+    return false;
+  }
+}
 // Conversion between two consecutive deal stages, count-based:
 // "X% (n/m)" where m is the previous stage's count and n this stage's.
 // "—" when the previous stage is empty (nothing to convert from).
@@ -1869,6 +2088,7 @@ function todoFollowUpRow(item) {
       <strong>${esc(l.fullName || l.whatsappNumber || 'Unnamed')}</strong>
       <span class="muted">${esc(l.whatsappNumber || '')}</span>
       ${item.action ? `<span class="muted">· ${esc(item.action)}</span>` : ''}
+      <div class="muted followup-hint">Suggested: ${esc(todoFollowUpLabel(l))}</div>
     </div>
     <div class="todo-when">${item.date ? esc(item.date) : 'No date'}</div>
     <div class="todo-actions">
@@ -2056,7 +2276,8 @@ function todoBoardCard(l) {
   return `<div class="kanban-card todo-card" data-lead="${l.id}">
     <div class="todo-card-main"><strong>${esc(l.fullName || l.whatsappNumber || 'Unnamed')}</strong>
       <span class="muted">${esc(l.whatsappNumber || '')}</span>
-      ${l.nextAction ? `<span class="muted">· ${esc(l.nextAction)}</span>` : ''}</div>
+      ${l.nextAction ? `<span class="muted">· ${esc(l.nextAction)}</span>` : ''}
+      <span class="muted followup-hint">Suggested: ${esc(todoFollowUpLabel(l))}</span></div>
     <div class="todo-when">${when.cls ? `<span class="${when.cls}">${esc(when.text)}</span>` : `<span class="muted">${esc(when.text)}</span>`}</div>
     <div class="todo-actions">
       <button class="btn-call" data-todo-call="${l.id}">Call</button>
@@ -2406,6 +2627,7 @@ async function openLead(id) {
     </div>`;
   $('#lead-modal-body').innerHTML = `
     <div class="brief"><span class="flag">${esc(l.briefFlag)}</span> — ${esc(l.brief || 'Brief pending.')}</div>
+    ${followUpSectionHtml(l)}
     ${formHtml}
     <p class="muted">Score ${l.score} · ${esc(l.tier)} · First contact ${fmtDate(l.firstContactAt)} · Last activity ${fmtDate(l.lastActivityAt)} · Sheet row ${l.sheetRow || '—'}${l.pendingPush ? ' · <strong>Has local edits waiting to push</strong>' : ''}</p>
     <div class="modal-actions">
@@ -2441,6 +2663,12 @@ async function openLead(id) {
   // directly — confirmAndCall shows the name + number first.
   const callBtn = $('#lm-call');
   if (callBtn) callBtn.addEventListener('click', () => confirmAndCall(l));
+  // Recommended follow-up: copy only. Nothing here sends a message —
+  // the team member copies the draft (or opens wa.me) and sends it
+  // from their own WhatsApp. The draft is recomputed from the lead
+  // record at click time, so it can never be a stale copy.
+  const copyBtn = $('#lm-copy-followup');
+  if (copyBtn) copyBtn.addEventListener('click', () => copyFollowUpDraft(recommendFollowUp(l).draft));
   // Log a call: outcome + optional note; attempts +1, Last Contact =
   // now, outcome appended to notes (pushes to the sheet like any
   // other edit). Re-opens the lead so attempts/notes refresh.

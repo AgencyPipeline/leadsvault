@@ -556,6 +556,16 @@ html[data-theme="dark"] #btn-sync.sync-stale { background: #2a2113; border-color
    broke. */
 .todo-card .todo-actions .btn-call, .todo-card .todo-actions .btn-wa { flex: 1 1 auto; }
 .todo-card .todo-actions .btn-secondary { flex: 1 1 100%; }
+/* Batch 28 (v35): recommended follow-up. The draft block is a
+   suggestion only — nothing here sends a message; the team copies it
+   or opens wa.me and sends from their own WhatsApp. The card hint is
+   one muted line, no draft text and no new buttons, so the v34 card
+   layout (Call + WhatsApp on one row, Snooze / Mark done on their
+   own rows) is untouched. */
+.followup-rec { margin-top: var(--space-4); }
+.followup-rec h3 { margin-bottom: var(--space-2); }
+.followup-draft { background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 12px 14px; line-height: 1.5; white-space: pre-wrap; }
+.followup-hint { font-size: 13px; margin-top: 2px; }
 .kanban-col .empty { font-size: 13px; margin: 4px; }
 .todo-panel { margin-top: 22px; }
 .todo-section { margin-bottom: 22px; }
