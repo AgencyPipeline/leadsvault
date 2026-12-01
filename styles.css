@@ -382,3 +382,32 @@ html[data-theme="dark"] #btn-sync.sync-stale { background: #2a2113; border-color
 @keyframes sync-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(183, 121, 31, .45); } 50% { box-shadow: 0 0 0 6px rgba(183, 121, 31, 0); } }
 .sync-stale-note { font-size: 12px; font-weight: 700; color: var(--amber); white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) { #btn-sync.sync-stale { animation: none; } }
+
+/* --- Batch 17 (v22): calendar target + 30-min gap + pending edits --- */
+/* Calendar picker row in the Calendar view header. */
+.cal-filter-row { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+.cal-filter-row select { min-height: 36px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--ink); padding: 4px 8px; }
+/* Google chips are two lines now: title, then the source calendar
+   name in smaller text. The base .cal-chip keeps nowrap + ellipsis,
+   so each line gets its own ellipsis instead of wrapping. */
+.cal-chip-main, .cal-chip-cal { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cal-chip-cal { font-size: 10px; opacity: .8; }
+/* Today agenda: rows in time order, gaps spelled out between them. */
+.agenda-list { display: flex; flex-direction: column; gap: 2px; }
+.agenda-row { display: flex; gap: 10px; align-items: baseline; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.agenda-time { font-size: 13px; font-weight: 700; white-space: nowrap; min-width: 108px; }
+.agenda-title { flex: 1; font-size: 14px; }
+.agenda-cal { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.agenda-gap { font-size: 12px; padding: 2px 0 2px 118px; }
+.agenda-gap-ok { color: var(--muted); }
+.agenda-gap-bad { color: var(--red); font-weight: 700; }
+/* Inline conflict warning in the Schedule form: red border + text,
+   shown only while the picked slot clashes. */
+.ms-conflict { border: 1px solid var(--red); color: var(--red); border-radius: 8px; padding: 8px 10px; font-size: 13px; font-weight: 600; margin: 8px 0; }
+.ms-conflict[hidden] { display: none; }
+/* Pending-edits card (Settings): one block per pending lead. */
+.pending-list { display: flex; flex-direction: column; gap: 12px; }
+.pending-item { border-top: 1px solid var(--line); padding-top: 10px; }
+.pending-lead { font-weight: 700; text-align: left; }
+.pending-changes { margin-top: 4px; }
+.pending-change { font-size: 13px; padding: 2px 0 2px 12px; border-left: 2px solid var(--line); margin: 4px 0; }

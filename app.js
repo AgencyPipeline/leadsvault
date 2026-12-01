@@ -194,7 +194,7 @@ $('#global-search').addEventListener('input', (e) => {
 $('#btn-sync').addEventListener('click', async () => {
   try {
     const data = await api('/api/sync', 'POST', {});
-    toast(`Sync done: ${data.inserted} new, ${data.updated} updated, ${data.totalLeads} total.`);
+    toast(`Sync done: ${data.inserted} new, ${data.updated} updated, ${data.totalLeads} total.${syncPushSuffix(data)}`);
     route();
   } catch (e) { toast(e.message); }
 });
@@ -293,9 +293,184 @@ function applySyncStale(lastSyncAt, nowMs = Date.now()) {
   if (stale) note.textContent = lastSyncAt ? `Sync needed — last sync ${fmtDate(lastSyncAt)}` : 'Sync needed — never synced';
 }
 
+// Batch 17: applySyncStale only ran inside renderDashboard, so a tab
+// left open never re-evaluated — at 12:41 IST the Dashboard showed a
+// 27-minute-old last sync with a calm Sync button, and at 12:56 the
+// same with a 15-minute-old one. The last known sync time is kept
+// here and re-checked every 60 s while the Dashboard is open, with
+// no reload; the timer stops on navigation away from the Dashboard.
+// After any sync completes the fresh time is applied at once
+// (refreshSyncStale), not at the next tick. The timer never triggers
+// a sync itself — highlight only, as before.
+let lastKnownSyncAt = null;
+let syncStaleTimer = null;
+const SYNC_STALE_CHECK_MS = 60 * 1000;
+function startSyncStaleTimer() {
+  stopSyncStaleTimer();
+  syncStaleTimer = setInterval(() => applySyncStale(lastKnownSyncAt), SYNC_STALE_CHECK_MS);
+}
+function stopSyncStaleTimer() {
+  if (syncStaleTimer !== null) { clearInterval(syncStaleTimer); syncStaleTimer = null; }
+}
+function refreshSyncStale(lastSyncAt) {
+  if (lastSyncAt !== undefined) lastKnownSyncAt = lastSyncAt || null;
+  applySyncStale(lastKnownSyncAt);
+}
+
+// --- Batch 17: calendar target + 30-minute gap -----------------------
+// Monish's rule: 30 minutes clear between the end of one meet and
+// the start of the next. The Worker enforces it server-side
+// (findBufferConflict in calendar.js); these are the frontend
+// mirrors — the inline warning in the Schedule form and the Today
+// agenda use them, so a clash is visible before submit, not only as
+// a server error after it.
+const MEET_BUFFER_MS = 30 * 60 * 1000;
+const CAL_FILTER_KEY = 'lv-cal-filter';
+
+// Pure: same 30-minute-gap rule as the Worker's findBufferConflict —
+// an event ending exactly `bufferMs` before the slot (or starting
+// exactly `bufferMs` after it) is OK; anything closer is a clash.
+// All-day (date-only) events never clash. Returns the first
+// conflicting event, or null.
+function findMeetConflict(events, startMs, endMs, bufferMs = MEET_BUFFER_MS) {
+  const lo = startMs - bufferMs;
+  const hi = endMs + bufferMs;
+  for (const e of events || []) {
+    if (!e || !e.start || !String(e.start).includes('T')) continue;
+    const s = Date.parse(e.start);
+    const en = e.end && String(e.end).includes('T') ? Date.parse(e.end) : s;
+    if (Number.isNaN(s) || Number.isNaN(en)) continue;
+    if (s < hi && en > lo) return e;
+  }
+  return null;
+}
+
+// The calendar an event came from, for chips, detail, and agenda.
+// Never shows a raw calendar id (the Performance Marketing id is a
+// long @group.calendar.google.com string) — an event the server did
+// not label shows as "Calendar".
+function calendarNameOf(e) {
+  if (!e) return 'Calendar';
+  if (e.calendarName) return e.calendarName;
+  if (e.calendarId === 'primary') return 'Primary';
+  return 'Calendar';
+}
+
+// Unique calendars present in an event list, in first-seen order.
+function calendarsFromEvents(events) {
+  const seen = new Map();
+  for (const e of events || []) {
+    const id = (e && e.calendarId) || 'unknown';
+    if (!seen.has(id)) seen.set(id, { id, name: calendarNameOf(e) });
+  }
+  return [...seen.values()];
+}
+
+// Which calendar the picker shows: an explicit stored choice wins
+// (including 'all'); otherwise the meet target when it is among the
+// loaded calendars; otherwise all calendars.
+function resolveCalendarFilter(stored, availableIds, targetId) {
+  if (stored === 'all') return 'all';
+  if (stored && availableIds.includes(stored)) return stored;
+  if (targetId && availableIds.includes(targetId)) return targetId;
+  return 'all';
+}
+
+// Events visible under a filter. Unlabelled events (no calendarId —
+// e.g. from an older server) show under every filter rather than
+// vanishing from a filtered view.
+function filterCalendarEvents(events, filterId) {
+  if (!filterId || filterId === 'all') return events || [];
+  return (events || []).filter((e) => !e.calendarId || e.calendarId === filterId);
+}
+
+// The picked slot as epoch ms, or null when the form is incomplete.
+function meetSlotTimes(date, time, durMin) {
+  if (!date || !time || !(durMin > 0)) return null;
+  const startMs = Date.parse(`${date}T${time}:00+05:30`);
+  if (Number.isNaN(startMs)) return null;
+  return { startMs, endMs: startMs + durMin * 60000 };
+}
+
+// Pure: today's agenda — the day's timed events in time order, with
+// the gap after each one spelled out. Gaps under 30 min and
+// overlaps are flagged (the month grid hides them behind "+N
+// more"). `events` are the already-filtered visible events.
+function dayAgendaHtml(events, todayKey) {
+  const timed = (events || [])
+    .filter((e) => e && e.start && String(e.start).includes('T') && istDateKey(e.start) === todayKey)
+    .map((e) => ({ e, s: Date.parse(e.start), en: e.end && String(e.end).includes('T') ? Date.parse(e.end) : Date.parse(e.start) }))
+    .filter((x) => !Number.isNaN(x.s) && !Number.isNaN(x.en))
+    .sort((a, b) => a.s - b.s);
+  const allDay = (events || []).filter((e) => e && e.start && !String(e.start).includes('T') && istDateKey(e.start) === todayKey);
+  if (!timed.length && !allDay.length) return '<p class="muted">Nothing scheduled today.</p>';
+  const gapLabel = (gapMs) => {
+    const mins = Math.round(gapMs / 60000);
+    if (gapMs < 0) return { cls: 'agenda-gap-bad', text: `OVERLAP — ${-mins} min` };
+    if (gapMs === 0) return { cls: 'agenda-gap-bad', text: 'NO GAP — back-to-back' };
+    if (gapMs < MEET_BUFFER_MS) return { cls: 'agenda-gap-bad', text: `Only ${mins} min gap — 30 min required` };
+    return { cls: 'agenda-gap-ok', text: `${mins} min gap` };
+  };
+  const rows = [];
+  allDay.forEach((e) => rows.push(`<div class="agenda-row"><span class="agenda-time">All day</span><span class="agenda-title">${esc(e.summary || '(No title)')}</span><span class="agenda-cal">${esc(calendarNameOf(e))}</span></div>`));
+  timed.forEach((x, i) => {
+    rows.push(`<div class="agenda-row"><span class="agenda-time">${esc(istTime(x.e.start))} – ${esc(istTime(x.e.end))}</span><span class="agenda-title">${esc(x.e.summary || '(No title)')}</span><span class="agenda-cal">${esc(calendarNameOf(x.e))}</span></div>`);
+    if (i < timed.length - 1) {
+      const g = gapLabel(timed[i + 1].s - x.en);
+      rows.push(`<div class="agenda-gap ${g.cls}">${esc(g.text)}</div>`);
+    }
+  });
+  return `<div class="agenda-list">${rows.join('')}</div>`;
+}
+
+// The calendar picker row for the Calendar view header.
+function calendarFilterHtml(availableCals, calFilter) {
+  if (!availableCals.length) return '';
+  const opts = [`<option value="all"${calFilter === 'all' ? ' selected' : ''}>All calendars</option>`]
+    .concat(availableCals.map((c) => `<option value="${esc(c.id)}"${calFilter === c.id ? ' selected' : ''}>${esc(c.name)}</option>`));
+  return `<p class="cal-filter-row"><label for="cal-filter">Calendar:</label> <select id="cal-filter" data-cal-filter>${opts.join('')}</select></p>`;
+}
+
+// Pure: the "Pending edits" card for Settings > Sheet sync — each
+// pending lead with its recorded changes (what changed, who changed
+// it, when). A lead with no audit entries at all gets the explicit
+// fallback line instead of an empty list — the flag came from the
+// sheet sync, not from a recorded edit.
+function pendingEditsHtml(edits) {
+  if (!edits || !edits.length) return '<p class="muted">No pending edits — everything in the ERP has reached the sheet.</p>';
+  const rows = edits.map(({ lead, changes }) => {
+    const first = (changes && changes[0]) || null;
+    const who = first ? `${esc(first.actorName || first.actorEmail || 'Unknown')}${first.actorRole ? ` (${esc(first.actorRole)})` : ''}` : '';
+    const when = first && first.at ? esc(fmtDate(first.at)) : '';
+    const changeLines = (changes && changes.length)
+      ? changes.map((c) => `<div class="pending-change">${esc(c.action)} — ${esc(c.detail || '')}${c.at ? ` <span class="muted">(${esc(fmtDate(c.at))})</span>` : ''}</div>`).join('')
+      : '<div class="pending-change">No change recorded — flagged by the sheet sync.</div>';
+    return `<div class="pending-item"><button class="btn-link pending-lead" data-lead="${esc(lead.id)}">${esc(lead.fullName || lead.whatsappNumber || '(No name)')} · ${esc(lead.whatsappNumber || '')}</button>
+      <span class="muted">${esc(lead.leadStatus || '')}${lead.owner ? ` · Owner: ${esc(lead.owner)}` : ''}${who ? ` · ${who}` : ''}${when ? ` · ${when}` : ''}</span>
+      <div class="pending-changes">${changeLines}</div></div>`;
+  });
+  return `<p><strong>${edits.length} lead(s) with local edits waiting to push.</strong> <button class="btn-link" data-action="pending-edits">View in Leads</button></p><div class="pending-list">${rows.join('')}</div>`;
+}
+
+// Pure: the push half of a sync/push response, appended to the
+// "Sync done" toast — so a sync that also pushed edits says so, and
+// a push failure is reported, never silently swallowed.
+function syncPushSuffix(d) {
+  if (!d) return '';
+  const parts = [];
+  if (d.pushed) parts.push(`${d.pushed} edit(s) pushed`);
+  if (d.pendingPush) parts.push(`${d.pendingPush} edit(s) still pending`);
+  if (d.pushFailed) parts.push(`push failed: ${d.pushErrors && d.pushErrors[0] ? d.pushErrors[0] : 'see Activity Log'}`);
+  return parts.length ? ' ' + parts.join(' · ') + '.' : '';
+}
+
 async function route() {
   if (!viewer()) { showLogin(); return; }
   const r = currentRoute();
+  // Batch 17: the stale-sync timer only runs while the Dashboard is
+  // open — stop it on navigation away so it never fires on other
+  // screens (renderDashboard restarts it).
+  if (r !== 'dashboard') stopSyncStaleTimer();
   // Role-gated screens: bounce to the dashboard instead of rendering a
   // bare API error (the server enforces the same gates — this is only
   // the friendly face of the rejection).
@@ -512,7 +687,7 @@ async function renderDashboard(view) {
     <div class="dash-head">
       <div>
         <h1>Dashboard</h1>
-        <p class="sub">WhatsApp + form leads, 26 Nov 2026 onwards · Last sync: ${d.sync && d.sync.lastSyncAt ? fmtDate(d.sync.lastSyncAt) : 'never'}${d.sync && d.sync.pendingPush ? ` · ${d.sync.pendingPush} lead(s) with local edits waiting to push` : ''}</p>
+        <p class="sub">WhatsApp + form leads, 26 Nov 2026 onwards · Last sync: ${d.sync && d.sync.lastSyncAt ? fmtDate(d.sync.lastSyncAt) : 'never'}${d.sync && d.sync.pendingPush ? ` · <button class="btn-link" data-action="pending-edits">${d.sync.pendingPush} lead(s) with local edits waiting to push</button>` : ''}</p>
       </div>
       <div class="period-toggle" role="group" aria-label="Period">${[7, 30, 90].map((n) => `<button class="period-btn ${dashPeriod === n ? 'active' : ''}" data-period="${n}">${n} days</button>`).join('')}</div>
     </div>
@@ -610,7 +785,8 @@ async function renderDashboard(view) {
   }));
   // Action cards (mobile): the two numbers that need a human today.
   view.querySelectorAll('[data-action]').forEach((el) => el.addEventListener('click', () => {
-    goToLeads(el.dataset.action === 'hot' ? 'hot' : 'needs-human');
+    const a = el.dataset.action;
+    goToLeads(a === 'hot' ? 'hot' : a === 'pending-edits' ? 'pending-edits' : 'needs-human');
   }));
   // Funnel steps open the matching Leads view.
   view.querySelectorAll('[data-funnel]').forEach((el) => el.addEventListener('click', () => {
@@ -641,8 +817,11 @@ async function renderDashboard(view) {
   view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
   // Batch 15: the Dashboard is where staleness is known (d.sync came
   // from /api/dashboard) — highlight the topbar Sync button here so a
-  // stale ERP is obvious the moment the Dashboard loads.
-  applySyncStale(d.sync && d.sync.lastSyncAt, nowMs);
+  // stale ERP is obvious the moment the Dashboard loads. Batch 17:
+  // keep the last known sync time and re-check it every 60 s while
+  // this view is open, so a tab left open turns amber on its own.
+  refreshSyncStale(d.sync && d.sync.lastSyncAt);
+  startSyncStaleTimer();
 }
 
 function leadRow(l) {
@@ -690,6 +869,9 @@ function filteredLeads() {
   // pre-qualifier to unassigned leads; this makes the tab mean the
   // same thing for Admin/Manager too.)
   else if (leadsView === 'prequal') list = list.filter((l) => !l.owner && l.leadStatus === 'New');
+  // Batch 17: the pending-edits queue — leads with local ERP edits
+  // waiting to push to the sheet.
+  else if (leadsView === 'pending-edits') list = list.filter((l) => l.pendingPush);
   return list;
 }
 
@@ -925,7 +1107,8 @@ async function renderLeads(view) {
   view = view || $('#view');
   await loadLeads();
   const list = filteredLeads();
-  const tabs = [['all', 'All'], ['hot', 'Hot'], ['warm', 'Warm'], ['needs-human', 'Needs human reply'], ['unassigned', 'Unassigned'], ['due', 'Follow-ups due'], ['stale', 'Stale'], ['no-response', 'No response'], ['briefs-pending', 'Briefs pending'], ['won', 'Won'], ['prequal', 'Pre-qualify']];
+  const pendingCount = leadsCache.filter((l) => l.pendingPush).length;
+  const tabs = [['all', 'All'], ['hot', 'Hot'], ['warm', 'Warm'], ['needs-human', 'Needs human reply'], ['unassigned', 'Unassigned'], ['due', 'Follow-ups due'], ['stale', 'Stale'], ['no-response', 'No response'], ['briefs-pending', 'Briefs pending'], ['won', 'Won'], ['prequal', 'Pre-qualify'], ['pending-edits', `Has local edits${pendingCount ? ` (${pendingCount})` : ''}`]];
   view.innerHTML = `
     <h1>Leads</h1>
     <p class="sub">${list.length} leads shown · ${leadsCache.length} total</p>
@@ -948,11 +1131,11 @@ async function renderLeads(view) {
   const body = view.querySelector('#leads-body');
   if (leadsMode === 'table') {
     body.innerHTML = `<div class="card"><table>
-      <thead><tr><th>Name</th><th>Number</th><th>Business</th><th>Need</th><th>AI status</th><th>Score</th><th>Tier</th><th>Status</th><th>Owner</th><th>Next follow-up</th></tr></thead>
+      <thead><tr><th>Name</th><th>Number</th><th>Business</th><th>Need</th><th>AI status</th><th>Score</th><th>Tier</th><th>Status</th><th>Owner</th><th>Next follow-up</th><th>Local edits</th></tr></thead>
       <tbody>${list.map((l) => `<tr class="row-link${isNewLead(l) ? ' row-new' : ''}" data-lead="${l.id}">
         <td><strong>${esc(l.fullName || '—')}</strong>${isNewLead(l) ? ' ' + newBadgeHtml() : ''}</td><td>${esc(l.whatsappNumber)}</td><td>${esc(l.business || '—')}</td>
         <td>${esc(l.need || '—')}</td><td>${esc(l.aiStatus || '—')}</td><td>${l.score}</td><td>${pillFor(l.tier)}</td>
-        <td>${esc(l.leadStatus)}</td><td>${esc(l.owner || '—')}</td><td>${l.nextFollowUp ? esc(l.nextFollowUp.slice(0, 10)) : '—'}</td></tr>`).join('')}</tbody>
+        <td>${esc(l.leadStatus)}</td><td>${esc(l.owner || '—')}</td><td>${l.nextFollowUp ? esc(l.nextFollowUp.slice(0, 10)) : '—'}</td><td>${l.pendingPush ? '<strong>Yes</strong>' : '—'}</td></tr>`).join('')}</tbody>
     </table>${list.length === 0 ? '<p class="muted">No leads match.</p>' : ''}</div>`;
   } else {
     const cols = {};
@@ -969,7 +1152,7 @@ async function renderLeads(view) {
       <div class="kanban-col" data-stage="${esc(stage)}"><h3>${esc(stage)} (${items.length})</h3>
       ${items.map((l) => `<div class="kanban-card row-link${isNewLead(l) ? ' is-new' : ''}" data-lead="${l.id}">
         <div class="name">${esc(l.fullName || 'No name')}${isNewLead(l) ? ' ' + newBadgeHtml() : ''}</div>
-        <div class="meta">${esc(l.whatsappNumber)} · ${l.score} · ${esc(l.aiStatus || '')}</div>
+        <div class="meta">${esc(l.whatsappNumber)} · ${l.score} · ${esc(l.aiStatus || '')}${l.pendingPush ? ' · <strong>Local edits</strong>' : ''}</div>
         <select data-move="${l.id}" onclick="event.stopPropagation()">${selectOptions(LEAD_STATUSES, l.leadStatus)}</select>
       </div>`).join('')}</div>`).join('')}</div>`;
     body.querySelectorAll('[data-move]').forEach((sel) => sel.addEventListener('change', async () => {
@@ -1100,13 +1283,15 @@ async function openLead(id) {
   // scheduler form; on success the Join Meet link stays visible and
   // the Next follow-up field reflects the meet date (the server
   // already set it on the lead).
-  $('#lm-meet-btn').addEventListener('click', () => {
+  $('#lm-meet-btn').addEventListener('click', async () => {
     const box = $('#lm-meet');
     if (!box) return;
     if (box.innerHTML) { box.innerHTML = ''; return; }
-    box.innerHTML = `<div class="card"><h3>Schedule meet</h3><p class="muted">Creates a Google Meet on your connected calendar (or the team's calendar) and sets the lead's next follow-up to the meet time.</p>${meetFormHtml({ leadId: id, leadLabel: l.fullName || l.whatsappNumber, titleDefault: `Discovery call with ${l.fullName || l.whatsappNumber}` })}</div>`;
+    const ctx = await ensureMeetCalendarCtx();
+    box.innerHTML = `<div class="card"><h3>Schedule meet</h3><p class="muted">Creates a Google Meet on your connected calendar (or the team's calendar) and sets the lead's next follow-up to the meet time.</p>${meetFormHtml({ leadId: id, leadLabel: l.fullName || l.whatsappNumber, titleDefault: `Discovery call with ${l.fullName || l.whatsappNumber}`, targetName: ctx.targetCalendarName })}</div>`;
     bindMeetForm(box, {
       leadId: id,
+      calendarCtx: ctx,
       onScheduled: (res) => {
         const f = $('#lm-followup');
         if (f && res.event && res.event.start) f.value = res.event.start.slice(0, 10);
@@ -1330,7 +1515,7 @@ function addMinutesRfc3339(rfc, mins) { return new Date(new Date(rfc).getTime() 
 // (default 30 min). Submits to POST /api/calendar/google/events,
 // which creates the Google Meet, mirrors an activity on the lead and
 // sets the lead's next follow-up.
-function meetFormHtml({ leadOptionsHtml, leadLabel, titleDefault }) {
+function meetFormHtml({ leadOptionsHtml, leadLabel, titleDefault, targetName }) {
   const d = nextHourIst();
   return `<div class="form-grid">
     <div>${fieldRow('Title', `<input id="ms-title" value="${esc(titleDefault || 'Discovery call')}">`)}</div>
@@ -1342,11 +1527,96 @@ function meetFormHtml({ leadOptionsHtml, leadLabel, titleDefault }) {
     <div>${fieldRow('Duration', `<select id="ms-duration"><option value="15">15 min</option><option value="30" selected>30 min</option><option value="45">45 min</option><option value="60">60 min</option></select>`)}</div>
     <div class="full">${fieldRow('Attendees (emails, comma-separated)', '<input id="ms-att" placeholder="client@company.com">')}</div>
   </div>
+  <p class="muted">Creates on: <strong id="ms-target-name">${esc(targetName || 'your connected calendar')}</strong></p>
+  <div id="ms-conflict" class="ms-conflict" hidden></div>
   <button id="ms-save" class="btn-primary" style="width:auto;">Schedule meet</button>
   <div id="ms-result"></div>`;
 }
 
-async function bindMeetForm(box, { leadId, onScheduled }) {
+// Cached target-calendar + month-events for the lead-modal meet
+// form (the Calendar view passes its own already-loaded data
+// instead). A failed fetch degrades to an empty ctx — the form
+// still renders with the fallback "your connected calendar" text
+// and no inline check, and the server enforces the gap on submit.
+let meetCtxCache = null;
+async function ensureMeetCalendarCtx() {
+  if (meetCtxCache) return meetCtxCache;
+  const ctx = { targetCalendarId: null, targetCalendarName: null, eventsByMonth: new Map() };
+  try {
+    const month = istMonthKey();
+    const g = await api(`/api/calendar/google?month=${month}`, 'GET');
+    if (g.targetCalendar) { ctx.targetCalendarId = g.targetCalendar.id; ctx.targetCalendarName = g.targetCalendar.summary; }
+    ctx.eventsByMonth.set(month, g.events || []);
+  } catch {}
+  meetCtxCache = ctx;
+  return ctx;
+}
+
+async function bindMeetForm(box, { leadId, onScheduled, calendarCtx } = {}) {
+  // Batch 17: inline conflict warning. calendarCtx carries the meet
+  // target + the month's events (the Calendar view passes its
+  // already-loaded ones; the lead modal passes a lazily-loaded ctx).
+  // The check runs on every date/time/duration change and once on
+  // open, against the target calendar only — the server re-checks
+  // authoritatively on submit, so a stale client list can never
+  // create a clash, only a late warning.
+  const ctx = calendarCtx || { targetCalendarId: null, targetCalendarName: null, eventsByMonth: new Map() };
+  if (!(ctx.eventsByMonth instanceof Map)) ctx.eventsByMonth = new Map(Object.entries(ctx.eventsByMonth || {}));
+  let checkToken = 0;
+  const updateTargetName = () => {
+    const n = box.querySelector('#ms-target-name');
+    if (n && ctx.targetCalendarName) n.textContent = ctx.targetCalendarName;
+  };
+  const checkSlot = async () => {
+    const my = ++checkToken;
+    const conflictEl = box.querySelector('#ms-conflict');
+    const saveBtn = box.querySelector('#ms-save');
+    const dateEl = box.querySelector('#ms-date');
+    const timeEl = box.querySelector('#ms-time');
+    const durEl = box.querySelector('#ms-duration');
+    if (!conflictEl || !dateEl || !timeEl || !durEl) return;
+    const slot = meetSlotTimes(dateEl.value, timeEl.value, Number(durEl.value) || 30);
+    if (!slot) {
+      conflictEl.hidden = true; conflictEl.textContent = '';
+      if (saveBtn) saveBtn.disabled = false;
+      return;
+    }
+    const month = (dateEl.value || '').slice(0, 7);
+    let evs = ctx.eventsByMonth.get(month);
+    if (!evs) {
+      try {
+        const g = await api(`/api/calendar/google?month=${month}`, 'GET');
+        evs = g.events || [];
+        if (g.targetCalendar && !ctx.targetCalendarId) {
+          ctx.targetCalendarId = g.targetCalendar.id;
+          ctx.targetCalendarName = g.targetCalendar.summary;
+          updateTargetName();
+        }
+        ctx.eventsByMonth.set(month, evs);
+      } catch { evs = []; }
+    }
+    if (my !== checkToken) return; // a newer keystroke already superseded this check
+    const targetEvs = (evs || []).filter((e) => !ctx.targetCalendarId || !e.calendarId || e.calendarId === ctx.targetCalendarId);
+    const clash = findMeetConflict(targetEvs, slot.startMs, slot.endMs);
+    if (clash) {
+      const when = `${istTime(clash.start)}${clash.end ? ' – ' + istTime(clash.end) : ''}`;
+      conflictEl.textContent = `Clashes with "${clash.summary || '(No title)'}" (${when}, ${calendarNameOf(clash)}) — meets need a 30-minute gap. Pick another time.`;
+      conflictEl.hidden = false;
+      if (saveBtn) saveBtn.disabled = true;
+    } else {
+      conflictEl.hidden = true; conflictEl.textContent = '';
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  };
+  updateTargetName();
+  ['#ms-date', '#ms-time', '#ms-duration'].forEach((sel) => {
+    const el = box.querySelector(sel);
+    if (el) {
+      el.addEventListener('input', () => { checkSlot(); });
+      el.addEventListener('change', () => { checkSlot(); });
+    }
+  });
+  checkSlot();
   box.querySelector('#ms-save').addEventListener('click', async () => {
     const title = box.querySelector('#ms-title').value.trim();
     const date = box.querySelector('#ms-date').value;
@@ -1377,7 +1647,8 @@ async function bindMeetForm(box, { leadId, onScheduled }) {
       });
       const link = res.event && res.event.hangoutLink
         ? ` <a href="${esc(res.event.hangoutLink)}" target="_blank" rel="noopener">Join Meet</a>` : '';
-      box.querySelector('#ms-result').innerHTML = `<p><strong>Meet scheduled.</strong>${link}</p>`;
+      const calBit = res.event && res.event.calendarName ? ` on ${esc(res.event.calendarName)}` : '';
+      box.querySelector('#ms-result').innerHTML = `<p><strong>Meet scheduled${calBit}.</strong>${link}</p>`;
       toast('Meet scheduled.');
       if (onScheduled) onScheduled(res);
     } catch (e) { toast(e.message); }
@@ -1430,8 +1701,9 @@ function monthGridHtml({ year, month, googleEvents, days }) {
     if (!key.startsWith(`${year}-${String(month).padStart(2, '0')}`)) return;
     const time = istTime(e.start);
     const label = `${time ? time + ' ' : ''}${e.summary || '(No title)'}`;
+    const calName = calendarNameOf(e);
     currentGoogleEvents.push(e);
-    add(key, { kind: 'google', label, idx: currentGoogleEvents.length - 1, title: e.summary || '' });
+    add(key, { kind: 'google', label, idx: currentGoogleEvents.length - 1, title: `${e.summary || ''} · ${calName}`, calName });
   });
   Object.keys(days || {}).forEach((d) => {
     (days[d] || []).forEach((ev) => {
@@ -1453,7 +1725,7 @@ function monthGridHtml({ year, month, googleEvents, days }) {
       const hidden = idx >= 3 ? ' cal-chip-hidden' : '';
       if (c.kind === 'followup') return `<button class="cal-chip cal-chip-followup${hidden}" data-lead="${c.leadId}" title="${esc(c.title || c.label)}">${esc(c.label)}</button>`;
       if (c.kind === 'activity') return `<span class="cal-chip cal-chip-activity${hidden}" title="${esc(c.title || c.label)}">${esc(c.label)}</span>`;
-      return `<button class="cal-chip cal-chip-google${hidden}" data-gevent="${c.idx}" title="${esc(c.title)}">${esc(c.label)}</button>`;
+      return `<button class="cal-chip cal-chip-google${hidden}" data-gevent="${c.idx}" title="${esc(c.title)}"><span class="cal-chip-main">${esc(c.label)}</span><span class="cal-chip-cal">${esc(c.calName || 'Calendar')}</span></button>`;
     }).join('')}${extra > 0 ? `<button class="cal-more" data-day="${key}">+${extra} more</button>` : ''}</div>`);
   }
   while (cells.length % 7 !== 0) cells.push('<div class="cal-cell cal-blank"></div>');
@@ -1558,6 +1830,7 @@ function googleEventDetailHtml(ev) {
   // calendar itself — not a person, so it never shows.
   const attendees = [...new Set((ev.attendees || []).filter((a) => a && !String(a).toLowerCase().endsWith('@group.calendar.google.com')))];
   return `<p class="muted">${esc(when)}</p>
+    <p class="muted">Calendar: ${esc(calendarNameOf(ev))}</p>
     <div class="event-desc">${formatEventDescription(ev.description)}</div>
     ${attendees.length ? `<h3 class="event-h">Attendees</h3><p>${attendees.map((a) => esc(a)).join('<br>')}</p>` : ''}
     <div class="modal-actions">
@@ -1589,31 +1862,63 @@ async function renderCalendar(view) {
   // dead end.
   let gcalHtml = '';
   let googleEvents = [];
+  let calendarTarget = null;
+  let gcalState = 'not-connected';
+  let gcalEmail = '';
+  let gcalError = '';
   try {
     const st = await api('/api/auth/google/status', 'GET');
     if (st.personal && st.personal.connected) {
       const g = await api(`/api/calendar/google?month=${calendarMonth}`, 'GET');
       googleEvents = g.events || [];
-      gcalHtml = `<div class="card"><h2>Google Calendar — connected as ${esc(st.personal.googleEmail || 'your account')}</h2>
-        <p class="muted">Events from your calendar${isScoped ? ' · showing only your leads’ events' : ''} (${googleEvents.length} event${googleEvents.length === 1 ? '' : 's'}).</p></div>`;
+      calendarTarget = g.targetCalendar || null;
+      gcalState = 'connected-personal';
+      gcalEmail = st.personal.googleEmail || 'your account';
     } else if (st.shared && st.shared.configured) {
       const g = await api(`/api/calendar/google?month=${calendarMonth}`, 'GET');
       googleEvents = g.events || [];
-      gcalHtml = `<div class="card"><h2>Google Calendar (${googleEvents.length} event${googleEvents.length === 1 ? '' : 's'})</h2>
-        <p class="muted">Events from the team's calendar${isScoped ? ' · showing only your leads’ events' : ''}. Connect your own calendar to schedule meets from it instead.</p>
-        <button id="cal-connect" class="btn-primary" style="width:auto;">Connect my calendar</button></div>`;
+      calendarTarget = g.targetCalendar || null;
+      gcalState = 'connected-shared';
     } else {
-      gcalHtml = `<div class="card"><h2>Google Calendar — not connected</h2><p class="muted">Connect a Google Calendar to see its events here and schedule meets from the ERP.</p><button id="cal-connect" class="btn-primary" style="width:auto;">Connect Google Calendar</button></div>`;
+      gcalState = 'not-connected';
     }
   } catch (e) {
-    gcalHtml = `<div class="card"><h2>Google Calendar</h2><p class="error">${esc(e.message)}</p></div>`;
+    gcalState = 'error';
+    gcalError = e.message;
+  }
+  // Batch 17: calendar picker — Performance Marketing by default,
+  // Primary, or All calendars. The choice persists per viewer in
+  // localStorage and the header always states which calendar is
+  // being shown, so a merged view can never be mistaken for one
+  // calendar again.
+  const availableCals = calendarsFromEvents(googleEvents);
+  let storedFilter = null;
+  try { storedFilter = localStorage.getItem(CAL_FILTER_KEY); } catch {}
+  const calFilter = resolveCalendarFilter(storedFilter, availableCals.map((c) => c.id), calendarTarget ? calendarTarget.id : null);
+  const shownEvents = filterCalendarEvents(googleEvents, calFilter);
+  const shownCalName = calFilter === 'all' ? 'All calendars' : (availableCals.find((c) => c.id === calFilter) || {}).name || 'Calendar';
+  const showingLine = `Showing: <strong>${esc(shownCalName)}</strong> (${shownEvents.length} event${shownEvents.length === 1 ? '' : 's'})`;
+  if (gcalState === 'connected-personal') {
+    gcalHtml = `<div class="card"><h2>Google Calendar — connected as ${esc(gcalEmail)}</h2>
+      <p class="muted">${showingLine}${isScoped ? ' · showing only your leads’ events' : ''}.</p>
+      ${calendarFilterHtml(availableCals, calFilter)}</div>`;
+  } else if (gcalState === 'connected-shared') {
+    gcalHtml = `<div class="card"><h2>Google Calendar (${shownEvents.length} event${shownEvents.length === 1 ? '' : 's'})</h2>
+      <p class="muted">${showingLine} — events from the team's calendar${isScoped ? ' · showing only your leads’ events' : ''}. Connect your own calendar to schedule meets from it instead.</p>
+      ${calendarFilterHtml(availableCals, calFilter)}
+      <button id="cal-connect" class="btn-primary" style="width:auto;">Connect my calendar</button></div>`;
+  } else if (gcalState === 'not-connected') {
+    gcalHtml = `<div class="card"><h2>Google Calendar — not connected</h2><p class="muted">Connect a Google Calendar to see its events here and schedule meets from the ERP.</p><button id="cal-connect" class="btn-primary" style="width:auto;">Connect Google Calendar</button></div>`;
+  } else {
+    gcalHtml = `<div class="card"><h2>Google Calendar</h2><p class="error">${esc(gcalError)}</p></div>`;
   }
   const days = Object.keys(data.days).sort();
   const [y, m] = calendarMonth.split('-').map(Number);
   const prev = new Date(Date.UTC(y, m - 2, 1)).toISOString().slice(0, 7);
   const next = new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 7);
   const monthLabel = new Date(Date.UTC(y, m - 1, 1)).toLocaleString('en-IN', { month: 'long', year: 'numeric', timeZone: 'UTC' });
-  const hasAnything = googleEvents.length > 0 || days.length > 0;
+  const todayKey = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const hasAnything = shownEvents.length > 0 || days.length > 0;
   view.innerHTML = `<h1>Calendar — ${esc(monthLabel)}</h1><p class="sub">Follow-ups and activities by due date.</p>
     <div class="view-tabs">
       <button class="view-tab" id="cal-prev">← Previous month</button>
@@ -1624,13 +1929,21 @@ async function renderCalendar(view) {
     <div id="cal-gcreate-form"></div>
     ${gcalHtml}
     <div class="card"><h2>${esc(monthLabel)}</h2>
-      ${hasAnything ? monthGridHtml({ year: y, month: m, googleEvents, days: data.days }) : '<p class="muted">Nothing scheduled this month.</p>'}
-    </div>`;
+      ${hasAnything ? monthGridHtml({ year: y, month: m, googleEvents: shownEvents, days: data.days }) : '<p class="muted">Nothing scheduled this month.</p>'}
+    </div>
+    <div class="card" data-day-agenda><h2>Today — agenda</h2>${dayAgendaHtml(shownEvents, todayKey)}</div>`;
   view.querySelector('#cal-prev').addEventListener('click', () => { calendarMonth = prev; renderCalendar(view); });
   view.querySelector('#cal-next').addEventListener('click', () => { calendarMonth = next; renderCalendar(view); });
   view.querySelector('#cal-today').addEventListener('click', () => { calendarMonth = istMonthKey(); renderCalendar(view); });
   const gcBtn = view.querySelector('#cal-gcreate');
-  if (gcBtn) gcBtn.addEventListener('click', () => openGoogleEventForm(view));
+  if (gcBtn) gcBtn.addEventListener('click', () => openGoogleEventForm(view, { target: calendarTarget, events: googleEvents, month: calendarMonth }));
+  // Batch 17: the calendar picker persists the choice and re-renders
+  // the view filtered to that calendar.
+  const calFilterEl = view.querySelector('[data-cal-filter]');
+  if (calFilterEl) calFilterEl.addEventListener('change', () => {
+    try { localStorage.setItem(CAL_FILTER_KEY, calFilterEl.value); } catch {}
+    renderCalendar(view);
+  });
   // "+N more" on a crowded day expands that day's cell to show every chip.
   view.querySelectorAll('.cal-more').forEach((btn) => btn.addEventListener('click', () => {
     const cell = btn.closest('.cal-cell');
@@ -1661,15 +1974,23 @@ async function renderCalendar(view) {
 // Schedule a meet from the Calendar view. The lead picker lists only
 // the leads in the viewer's scope (loadLeads applies the same
 // isolation as everywhere else); the meet is created with a Google
-// Meet link and mirrored as an activity on the lead.
-async function openGoogleEventForm(view) {
+// Meet link and mirrored as an activity on the lead. The form shows
+// which calendar the meet goes on and warns inline about clashes,
+// using the month's already-loaded events (no extra fetch).
+async function openGoogleEventForm(view, calCtx) {
   const leads = await loadLeads(true);
   const box = view.querySelector('#cal-gcreate-form');
   const leadOptions = `<option value="">—</option>${leads.map((l) => `<option value="${l.id}">${esc(l.fullName || l.whatsappNumber)}</option>`).join('')}`;
+  const target = (calCtx && calCtx.target) || null;
+  const ctx = {
+    targetCalendarId: target ? target.id : null,
+    targetCalendarName: target ? target.summary : null,
+    eventsByMonth: new Map(calCtx && calCtx.month ? [[calCtx.month, (calCtx.events || [])]] : []),
+  };
   box.innerHTML = `<div class="card"><h2>Schedule a meet</h2>
     <p class="muted">Creates the event on your connected calendar (or the team's calendar) with a Google Meet link, and mirrors it as an activity on the lead.</p>
-    ${meetFormHtml({ leadOptionsHtml: leadOptions, titleDefault: 'Discovery call' })}</div>`;
-  bindMeetForm(box, { onScheduled: () => renderCalendar(view) });
+    ${meetFormHtml({ leadOptionsHtml: leadOptions, titleDefault: 'Discovery call', targetName: ctx.targetCalendarName })}</div>`;
+  bindMeetForm(box, { onScheduled: () => renderCalendar(view), calendarCtx: ctx });
 }
 
 // --- Reports ---------------------------------------------------------
@@ -1759,7 +2080,14 @@ async function renderTeam(view) {
 
 // --- Settings --------------------------------------------------------
 async function renderSettings(view) {
-  const [sync, dq] = await Promise.all([api('/api/sync-status', 'GET'), api('/api/data-quality', 'GET')]);
+  // Batch 17: the pending-edits fetch must never break Settings —
+  // a failure here degrades to "no list" (the count above still
+  // shows), so it is caught to null.
+  const [sync, dq, pe] = await Promise.all([api('/api/sync-status', 'GET'), api('/api/data-quality', 'GET'), api('/api/pending-edits', 'GET').catch(() => null)]);
+  // Batch 17: a sync from Settings must refresh the topbar highlight
+  // at once — renderSettings re-fetches the status after every sync,
+  // so this line also covers the post-sync re-check.
+  refreshSyncStale(sync.lastSyncAt);
   view.innerHTML = `<h1>Settings</h1><p class="sub">Sync status and data quality.</p>
     <div class="card"><h2>Sheet sync</h2>
       <p>Spreadsheet: <strong>${esc(sync.spreadsheetId || 'not configured')}</strong></p>
@@ -1772,6 +2100,7 @@ async function renderSettings(view) {
         <button id="set-briefs" class="btn-secondary">Regenerate all briefs</button>
       </div>
     </div>
+    <div class="card"><h2>Pending edits</h2>${pendingEditsHtml(pe && pe.edits)}</div>
     <div class="card"><h2>Data quality</h2>
       <p>Duplicate numbers: <strong>${dq.duplicateGroups.length}</strong>${dq.duplicateGroups.length ? ' — ' + dq.duplicateGroups.map((g) => `${esc(g.number)} ×${g.count}`).join(', ') : ''}</p>
       <p>Missing business: <strong>${dq.missingBusiness}</strong> · Missing need: <strong>${dq.missingNeed}</strong> · Missing first contact: <strong>${dq.missingFirstContact}</strong></p>
@@ -1779,11 +2108,18 @@ async function renderSettings(view) {
     </div>
     <div class="card"><h2>About</h2><p class="muted">LeadsVault — WhatsApp + form leads, 26 Nov 2026 onwards. The Google Sheet is canonical for lead data.</p></div>`;
   $('#set-sync').addEventListener('click', async () => {
-    try { const d = await api('/api/sync', 'POST', {}); toast(`Sync done: ${d.inserted} new, ${d.updated} updated.`); renderSettings(view); } catch (e) { toast(e.message); }
+    try { const d = await api('/api/sync', 'POST', {}); toast(`Sync done: ${d.inserted} new, ${d.updated} updated.${syncPushSuffix(d)}`); renderSettings(view); } catch (e) { toast(e.message); }
   });
   $('#set-push').addEventListener('click', async () => {
     try { const d = await api('/api/push', 'POST', {}); toast(`Pushed ${d.pushed}, skipped ${d.skipped}.`); renderSettings(view); } catch (e) { toast(e.message); }
   });
+  // Batch 17: the pending-edits card is data, not navigation — a
+  // lead name opens that lead, "View in Leads" opens the filtered
+  // Leads tab. (The Dashboard's data-action handler is scoped to
+  // its own view, so Settings binds its own here.)
+  view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(el.dataset.lead)));
+  const peBtn = view.querySelector('[data-action="pending-edits"]');
+  if (peBtn) peBtn.addEventListener('click', () => goToLeads('pending-edits'));
   $('#set-briefs').addEventListener('click', async () => {
     try { const d = await api('/api/briefs/generate', 'POST', {}); toast(`Generated ${d.generated} briefs.`); } catch (e) { toast(e.message); }
   });
