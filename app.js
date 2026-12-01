@@ -700,6 +700,114 @@ function updatePeriodHero(view) {
   if (perDayEl) perDayEl.textContent = `${(total / dashPeriod).toFixed(1)} per day`;
 }
 
+// --- Batch 21: upcoming meetings on the Dashboard -------------------
+// The people with upcoming meets, at the very top of the Dashboard:
+// name, day + time, business / status / deal value when the meet
+// matches a lead, and Call + WhatsApp buttons when a phone is known.
+// Data comes from the SAME endpoint the Calendar view already uses
+// (GET /api/calendar/google?month=) — this month + next month, so the
+// 7-day window survives a month boundary. No new Worker endpoint:
+// the live Worker is still v1.0.10 and the calendar endpoint already
+// exists there. A failed fetch (calendar not connected) renders the
+// empty state — it never breaks the Dashboard.
+const UPCOMING_MEETINGS_DAYS = 7;
+const UPCOMING_MEETINGS_MAX = 8;
+
+// Pure: the person a calendar event is with. Event titles are
+// "Call with <Name>"; anything else is matched on the whole title.
+function meetingPersonName(summary) {
+  const s = String(summary || '').trim();
+  const m = s.match(/^call with\s+(.+)$/i);
+  return m ? m[1].trim() : s;
+}
+
+// Pure: "Today" / "Tomorrow" / "Wed 2 Dec" for an event start, in IST.
+function meetDayLabel(iso, nowMs) {
+  const key = istDateKey(iso);
+  const todayKey = new Date(nowMs).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const tomorrowKey = new Date(nowMs + 86400000).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  if (key === todayKey) return 'Today';
+  if (key === tomorrowKey) return 'Tomorrow';
+  try {
+    return new Date(iso).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', weekday: 'short', day: 'numeric', month: 'short' });
+  } catch { return key; }
+}
+
+// Pure: timed events whose end is still in the future and whose start
+// is within `days` days, in time order. An in-progress meet (started,
+// not yet ended) counts — it is still upcoming for the person. All-day
+// events are not meets and never appear. Returns the capped page plus
+// the full count, so the section can say how many more there are.
+function upcomingMeetings(events, nowMs, days = UPCOMING_MEETINGS_DAYS, max = UPCOMING_MEETINGS_MAX) {
+  const horizon = nowMs + days * 86400000;
+  const all = (events || [])
+    .filter((e) => e && e.start && String(e.start).includes('T'))
+    .map((e) => ({ e, s: Date.parse(e.start), en: e.end && String(e.end).includes('T') ? Date.parse(e.end) : Date.parse(e.start) }))
+    .filter((x) => !Number.isNaN(x.s) && !Number.isNaN(x.en) && x.en > nowMs && x.s < horizon)
+    .sort((a, b) => a.s - b.s)
+    .map((x) => x.e);
+  return { items: all.slice(0, max), total: all.length };
+}
+
+// Pure: match a meet to a lead by name, case-insensitively. On a
+// shared name, prefer the lead marked Call booked, then one with a
+// next follow-up set. No match returns null — the meet still shows,
+// just without action buttons.
+function matchLeadForMeeting(name, leads) {
+  const want = String(name || '').trim().toLowerCase();
+  if (!want) return null;
+  const matches = (leads || []).filter((l) => String(l.fullName || '').trim().toLowerCase() === want);
+  if (!matches.length) return null;
+  const rank = (l) => (l.aiStatus === 'Call booked' ? 0 : l.nextFollowUp ? 1 : 2);
+  return matches.slice().sort((a, b) => rank(a) - rank(b))[0];
+}
+
+// Pure: wa.me link for a number — same +91 rule as telHref.
+function waHref(number) {
+  const digits = String(number || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.length === 10) return 'https://wa.me/91' + digits;
+  return 'https://wa.me/' + digits;
+}
+
+// Pure HTML for the section. `meetings` is upcomingMeetings() output;
+// `leads` is the Dashboard's scoped lead list. Rows with a matched
+// lead open it on click; the Call / WhatsApp buttons stop that click.
+// The Call button never dials directly — it goes through
+// confirmAndCall, the same confirm the lead detail uses. There is no
+// tel: link anywhere in this markup.
+function upcomingMeetingsHtml(meetings, leads, nowMs) {
+  if (!meetings || !meetings.items.length) {
+    return '<div class="card" data-meetings><h2>Upcoming meetings</h2><p class="muted">No upcoming meetings</p></div>';
+  }
+  const rows = meetings.items.map((e, i) => {
+    const name = meetingPersonName(e.summary);
+    const lead = matchLeadForMeeting(name, leads);
+    const phone = lead ? lead.whatsappNumber || '' : '';
+    const bits = [];
+    if (lead) {
+      if (lead.business) bits.push(lead.business);
+      if (lead.aiStatus) bits.push(lead.aiStatus);
+      if (lead.leadStatus && lead.leadStatus !== 'New') bits.push(lead.leadStatus);
+      if (Number(lead.dealValue) > 0) bits.push('Deal ' + fmtINR(lead.dealValue));
+    }
+    const when = `${meetDayLabel(e.start, nowMs)} · ${istTime(e.start)}${e.end && String(e.end).includes('T') ? ' – ' + istTime(e.end) : ''}`;
+    const actions = phone
+      ? `<div class="meet-actions"><button type="button" class="btn-call" data-meet-call="${i}">Call</button><a class="btn-wa" href="${esc(waHref(phone))}" target="_blank" rel="noopener">WhatsApp</a></div>`
+      : '';
+    return `<div class="meet-row${lead ? ' row-link' : ''}"${lead ? ` data-meet-lead="${lead.id}"` : ''}>
+      <div class="meet-info"><strong>${esc(name || e.summary || '(No title)')}</strong>
+        <div class="meet-when">${esc(when)}</div>
+        ${bits.length ? `<div class="muted">${esc(bits.join(' · '))}</div>` : ''}
+        ${phone ? `<div class="meet-phone">${esc(phone)}</div>` : ''}
+      </div>${actions}</div>`;
+  }).join('');
+  const more = meetings.total > meetings.items.length
+    ? `<p class="muted">+${meetings.total - meetings.items.length} more upcoming meeting${meetings.total - meetings.items.length === 1 ? '' : 's'}</p>`
+    : '';
+  return `<div class="card" data-meetings><h2>Upcoming meetings</h2><div class="meet-list">${rows}</div>${more}</div>`;
+}
+
 async function renderDashboard(view) {
   const myToken = ++dashRenderToken;
   // Pipeline data feeds the Deal funnel card (stage counts + conversions).
@@ -710,7 +818,31 @@ async function renderDashboard(view) {
   if (myToken !== dashRenderToken) return; // superseded by a newer render
   const allLeads = await loadLeads(true);
   if (myToken !== dashRenderToken) return; // superseded by a newer render
+  // Batch 21: upcoming meetings — same Google Calendar endpoint the
+  // Calendar view uses (this month + next month). Best-effort: a
+  // failed fetch renders the empty state, never a broken Dashboard.
+  // The target calendar (Performance Marketing by default) wins when
+  // the server names one; otherwise every returned event counts.
+  let meetEvents = [];
+  try {
+    const monthKey = istMonthKey();
+    const [cy, cm] = monthKey.split('-').map(Number);
+    const nextKey = new Date(Date.UTC(cy, cm, 1)).toISOString().slice(0, 7);
+    const res = await Promise.allSettled([
+      api(`/api/calendar/google?month=${monthKey}`, 'GET'),
+      api(`/api/calendar/google?month=${nextKey}`, 'GET'),
+    ]);
+    let targetId = null;
+    for (const r of res) {
+      if (r.status !== 'fulfilled') continue;
+      if (!targetId && r.value.targetCalendar) targetId = r.value.targetCalendar.id;
+      meetEvents.push(...(r.value.events || []));
+    }
+    if (targetId) meetEvents = meetEvents.filter((e) => !e.calendarId || e.calendarId === targetId);
+  } catch { meetEvents = []; }
+  if (myToken !== dashRenderToken) return; // superseded by a newer render
   const nowMs = Date.now();
+  const meetings = upcomingMeetings(meetEvents, nowMs);
   const periodLeads = allLeads.filter((l) => inPeriod(l.firstContactAt, dashPeriod, nowMs));
   const f = funnelStats(periodLeads);
   const pipeValue = openPipelineValue(periodLeads);
@@ -739,6 +871,7 @@ async function renderDashboard(view) {
       </div>
       <div class="period-toggle" role="group" aria-label="Period">${[7, 30, 90].map((n) => `<button class="period-btn ${dashPeriod === n ? 'active' : ''}" data-period="${n}">${n} days</button>`).join('')}</div>
     </div>
+    ${upcomingMeetingsHtml(meetings, allLeads, nowMs)}
     <div class="kpi-grid kpi-hero">
       <div class="kpi" data-hero="total"><div class="kpi-num" data-hero-total-num>${f.total}</div><div class="kpi-label">Leads</div><div class="muted" data-per-day>${(f.total / dashPeriod).toFixed(1)} per day</div></div>
       <div class="kpi" data-hero="qualified"><div class="kpi-num">${f.qualified}</div><div class="kpi-label">Qualified leads</div><div class="muted">${pctLabel(f.qualifiedPct)} of leads qualify</div></div>
@@ -863,6 +996,16 @@ async function renderDashboard(view) {
   // Lead rows on the dashboard open the lead — previously these looked
   // clickable (row-link) but had no handler at all.
   view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
+  // Batch 21: upcoming-meeting rows. The row opens the matched lead;
+  // the Call button stops that click and dials through the same
+  // confirm the lead detail uses (never directly). The WhatsApp link
+  // is a plain anchor — no handler needed.
+  view.querySelectorAll('[data-meet-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.meetLead))));
+  view.querySelectorAll('[data-meet-call]').forEach((btn) => btn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const lead = matchLeadForMeeting(meetingPersonName(meetings.items[Number(btn.dataset.meetCall)]?.summary), allLeads);
+    if (lead) confirmAndCall(lead);
+  }));
   // Batch 15: the Dashboard is where staleness is known (d.sync came
   // from /api/dashboard) — highlight the topbar Sync button here so a
   // stale ERP is obvious the moment the Dashboard loads. Batch 17:
@@ -2326,15 +2469,16 @@ function startVoiceNote({ lang, textarea, statusEl, micBtn }) {
 }
 
 // --- Tap-to-call (Batch 19) ------------------------------------------
-// The Call button lives in ONE place only: the lead detail panel, in
-// the fields area beside the phone number field. It is NOT on table
-// rows or kanban cards (a scrolling thumb must never dial), and the
-// number itself is plain text everywhere — never a link. Tapping
-// Call never dials directly: it opens the in-app confirm with the
-// lead's name + full number (Call / Cancel), and only the Call
-// button there dials, through a plain tel: link — free, opens the
-// phone dialer, no telephony provider. The confirm focuses Cancel
-// by default, so Enter never dials by accident.
+// The Call button lives in two places: the lead detail panel, in the
+// fields area beside the phone number field, and the Dashboard's
+// Upcoming meetings rows (Batch 21). It is NOT on table rows or
+// kanban cards (a scrolling thumb must never dial), and the number
+// itself is plain text everywhere — never a link. Tapping Call never
+// dials directly: it opens the in-app confirm with the lead's name +
+// full number (Call / Cancel), and only the Call button there dials,
+// through a plain tel: link — free, opens the phone dialer, no
+// telephony provider. The confirm focuses Cancel by default, so
+// Enter never dials by accident.
 function telHref(number) {
   const digits = String(number || '').replace(/\D/g, '');
   if (!digits) return '';
