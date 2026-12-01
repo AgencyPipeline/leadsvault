@@ -446,19 +446,22 @@ html[data-theme="dark"] #btn-sync.sync-stale { background: #2a2113; border-color
 /* --- Batch 21 (v25): upcoming meetings on the Dashboard --- */
 /* Batch 21b (v26): every row also gets View info — a neutral outline
    pill beside Call / WhatsApp (or on its own when there is no lead to
-   call). Compact rows: name + time on the left, actions on the right.
+   call). Batch 21d (v28): compact two-line rows — name + day/time on
+   line 1, business · status · phone on a single muted line 2; buttons
+   stay 44px targets but slimmer (less dead space, not smaller taps).
    At phone width the row wraps and the buttons go full width, each at
    least 44px tall — no horizontal overflow. */
 .meet-list { display: flex; flex-direction: column; }
-.meet-row { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.meet-row { display: flex; gap: 10px; align-items: center; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid var(--line); }
 .meet-row:last-child { border-bottom: none; }
 .meet-info { min-width: 0; flex: 1; }
+.meet-line1 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
 .meet-info strong { font-size: 15px; }
-.meet-when { font-size: 13px; font-weight: 700; margin-top: 2px; }
-.meet-info .muted { margin-top: 2px; }
-.meet-phone { font-size: 13px; font-weight: 600; margin-top: 2px; }
-.meet-actions { display: flex; gap: 8px; flex-shrink: 0; }
-.meet-actions .btn-call, .meet-actions .btn-wa, .meet-actions .btn-info { min-height: 44px; display: inline-flex; align-items: center; justify-content: center; padding: 10px 18px; }
+.meet-when { font-size: 13px; font-weight: 600; }
+.meet-when::before { content: '·'; margin-right: 10px; color: var(--muted); }
+.meet-meta { font-size: 13px; margin-top: 2px; }
+.meet-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.meet-actions .btn-call, .meet-actions .btn-wa, .meet-actions .btn-info { min-height: 44px; display: inline-flex; align-items: center; justify-content: center; padding: 8px 12px; font-size: 13px; }
 .btn-wa { background: var(--card); border: 1.5px solid var(--accent); color: var(--accent); border-radius: 999px; font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap; text-decoration: none; }
 .btn-wa:hover { background: var(--accent-soft); }
 .btn-wa:active { transform: scale(0.97); }

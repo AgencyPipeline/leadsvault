@@ -857,11 +857,14 @@ function upcomingMeetingsHtml(meetings, leads, nowMs, opts = {}) {
     const actions = `<div class="meet-actions">${phone
       ? `<button type="button" class="btn-call" data-${p}meet-call="${i}">Call</button><a class="btn-wa" href="${esc(waHref(phone))}" target="_blank" rel="noopener">WhatsApp</a>`
       : ''}<button type="button" class="btn-info" data-${p}meet-info="${i}">View info</button></div>`;
+    // Batch 21d: compact two-line rows — line 1 is name + day/time on
+    // one line; line 2 (muted) folds business · status · phone into a
+    // single meta line. The old four-line layout (name / when / bits /
+    // phone) made every meet eat ~100px of Dashboard height.
+    const meta = [...bits, phone].filter(Boolean).join(' · ');
     return `<div class="meet-row${lead ? ' row-link' : ''}"${lead ? ` data-${p}meet-lead="${lead.id}"` : ''}>
-      <div class="meet-info"><strong>${esc(name || e.summary || '(No title)')}</strong>
-        <div class="meet-when">${esc(when)}</div>
-        ${bits.length ? `<div class="muted">${esc(bits.join(' · '))}</div>` : ''}
-        ${phone ? `<div class="meet-phone">${esc(phone)}</div>` : ''}
+      <div class="meet-info"><div class="meet-line1"><strong>${esc(name || e.summary || '(No title)')}</strong><span class="meet-when">${esc(when)}</span></div>
+        ${meta ? `<div class="meet-meta muted">${esc(meta)}</div>` : ''}
       </div>${actions}</div>`;
   }).join('');
   const hidden = meetings.total - meetings.items.length;
