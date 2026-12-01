@@ -465,6 +465,9 @@ html[data-theme="dark"] #btn-sync.sync-stale { background: #2a2113; border-color
 .btn-info { background: var(--card); border: 1.5px solid var(--line); color: var(--text); border-radius: 999px; font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap; }
 .btn-info:hover { border-color: var(--accent); color: var(--accent); }
 .btn-info:active { transform: scale(0.97); }
+/* Batch 21c (v27): the "+N more / Show fewer" toggle under each
+   meetings section — a plain link button, 44px target. */
+.meet-more { margin-top: 6px; min-height: 44px; text-align: left; }
 @media (max-width: 480px) {
   .meet-row { flex-wrap: wrap; }
   .meet-actions { width: 100%; }

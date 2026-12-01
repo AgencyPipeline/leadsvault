@@ -713,6 +713,38 @@ function updatePeriodHero(view) {
 const UPCOMING_MEETINGS_DAYS = 7;
 const UPCOMING_MEETINGS_MAX = 8;
 
+// Batch 21c: dedupe calendar events by id. The Worker's month query
+// is widened by 1 day on each side (worker/src/calendar.js
+// listGoogleEvents), so the Dashboard's three parallel month fetches
+// (previous + this + next) OVERLAP: an event starting 30 Nov–1 Dec
+// is returned by BOTH the November and the December fetch. The
+// Dashboard concatenated the three lists without deduping, so those
+// meets rendered twice on the live Dashboard (v26, 1 Dec 15:01 IST —
+// Sujal, Aayush, Saroop, Rahul, Prasad, Sahil, Jeremy doubled, while
+// 28–29 Nov meets, outside the overlap, showed once). v25 never
+// showed it: it fetched only two months, and the Dec/Jan overlap
+// held no meets. First occurrence wins; an event with no id is keyed
+// by start + summary. The render itself already replaces the whole
+// Dashboard (view.innerHTML = …), so there is no append-without-clear
+// anywhere on the Dashboard — the duplication was in the merged data,
+// not in the DOM write.
+function dedupeEvents(events) {
+  const seen = new Set();
+  return (events || []).filter((e) => {
+    if (!e) return false;
+    const key = e.id || `${e.start || ''}|${e.summary || ''}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+// Batch 21c: expand/collapse state for the meetings sections —
+// module-level so it survives the re-render the toggle triggers.
+// Defaults collapsed (the 8-row cap); a toggle re-renders with the
+// full list, a second toggle collapses back.
+const meetExpanded = { upcoming: false, past: false };
+
 // Pure: the person a calendar event is with. Event titles are
 // "Call with <Name>"; anything else is matched on the whole title.
 function meetingPersonName(summary) {
@@ -740,7 +772,10 @@ function meetDayLabel(iso, nowMs) {
 // the full count, so the section can say how many more there are.
 function upcomingMeetings(events, nowMs, days = UPCOMING_MEETINGS_DAYS, max = UPCOMING_MEETINGS_MAX) {
   const horizon = nowMs + days * 86400000;
-  const all = (events || [])
+  // Batch 21c: dedupe first — the merged month fetches can carry the
+  // same event twice (see dedupeEvents), and the selector must never
+  // hand the section a doubled list, whatever its caller passed in.
+  const all = dedupeEvents(events)
     .filter((e) => e && e.start && String(e.start).includes('T'))
     .map((e) => ({ e, s: Date.parse(e.start), en: e.end && String(e.end).includes('T') ? Date.parse(e.end) : Date.parse(e.start) }))
     .filter((x) => !Number.isNaN(x.s) && !Number.isNaN(x.en) && x.en > nowMs && x.s < horizon)
@@ -793,6 +828,13 @@ function upcomingMeetingsHtml(meetings, leads, nowMs, opts = {}) {
   const emptyText = opts.empty || 'No upcoming meetings';
   const moreWord = opts.moreWord || 'upcoming';
   const p = opts.prefix ? opts.prefix + '-' : '';
+  // Batch 21c: the "+N more" label is a real expand/collapse button
+  // (it was static text, so the hidden rows — e.g. Mounika's 9pm meet
+  // behind "+2 more" — were unreachable). `cap` is the collapsed page
+  // size; `expanded` flips the label to "Show fewer". The button only
+  // renders when there really are more meetings than the cap.
+  const cap = opts.cap || UPCOMING_MEETINGS_MAX;
+  const expanded = !!opts.expanded;
   if (!meetings || !meetings.items.length) {
     return `<div class="card" data-meetings><h2>${esc(title)}</h2><p class="muted">${esc(emptyText)}</p></div>`;
   }
@@ -822,8 +864,9 @@ function upcomingMeetingsHtml(meetings, leads, nowMs, opts = {}) {
         ${phone ? `<div class="meet-phone">${esc(phone)}</div>` : ''}
       </div>${actions}</div>`;
   }).join('');
-  const more = meetings.total > meetings.items.length
-    ? `<p class="muted">+${meetings.total - meetings.items.length} more ${moreWord} meeting${meetings.total - meetings.items.length === 1 ? '' : 's'}</p>`
+  const hidden = meetings.total - meetings.items.length;
+  const more = meetings.total > cap
+    ? `<button type="button" class="btn-link meet-more" data-${p}meet-more="${opts.prefix || 'upcoming'}">${expanded ? `Show fewer ${moreWord} meetings` : `+${hidden} more ${moreWord} meeting${hidden === 1 ? '' : 's'}`}</button>`
     : '';
   return `<div class="card" data-meetings><h2>${esc(title)}</h2><div class="meet-list">${rows}</div>${more}</div>`;
 }
@@ -837,7 +880,9 @@ const PAST_MEETINGS_MAX = 8;
 
 function pastMeetings(events, nowMs, days = PAST_MEETINGS_DAYS, max = PAST_MEETINGS_MAX) {
   const cutoff = nowMs - days * 86400000;
-  const all = (events || [])
+  // Batch 21c: dedupe first — same overlapping-fetch cause as
+  // upcomingMeetings (see dedupeEvents).
+  const all = dedupeEvents(events)
     .filter((e) => e && e.start && String(e.start).includes('T'))
     .map((e) => ({ e, s: Date.parse(e.start), en: e.end && String(e.end).includes('T') ? Date.parse(e.end) : Date.parse(e.start) }))
     .filter((x) => !Number.isNaN(x.s) && !Number.isNaN(x.en) && x.en <= nowMs && x.en > cutoff)
@@ -849,8 +894,8 @@ function pastMeetings(events, nowMs, days = PAST_MEETINGS_DAYS, max = PAST_MEETI
 // Same rows as upcoming — same matching, same buttons, same
 // View-info panel — just a different heading, window and
 // data-attribute prefix.
-function pastMeetingsHtml(meetings, leads, nowMs) {
-  return upcomingMeetingsHtml(meetings, leads, nowMs, { title: 'Past meetings', empty: 'No past meetings', moreWord: 'past', prefix: 'past' });
+function pastMeetingsHtml(meetings, leads, nowMs, opts = {}) {
+  return upcomingMeetingsHtml(meetings, leads, nowMs, { title: 'Past meetings', empty: 'No past meetings', moreWord: 'past', prefix: 'past', cap: PAST_MEETINGS_MAX, expanded: !!opts.expanded });
 }
 
 // Batch 21b — meeting-info panel body (pure). For a meet with no ERP
@@ -932,6 +977,21 @@ function bindMeetingButtons(view, meetings, leads, nowMs, prefix = '') {
   }));
 }
 
+// Batch 21c: wire a meetings section's "+N more / Show fewer"
+// button. `prefix` is '' for upcoming (data-meet-more) and 'past'
+// for past (data-past-meet-more). A tap flips the section's expanded
+// state and re-renders the Dashboard (same cost as the period toggle);
+// the re-render reads meetExpanded, so the expanded list — or the
+// collapsed cap — comes back.
+function bindMeetMoreButtons(view, prefix = '') {
+  const p = prefix ? prefix + '-' : '';
+  const section = prefix || 'upcoming';
+  view.querySelectorAll(`[data-${p}meet-more]`).forEach((btn) => btn.addEventListener('click', () => {
+    meetExpanded[section] = !meetExpanded[section];
+    renderDashboard(view).catch((e) => toast(e.message));
+  }));
+}
+
 async function renderDashboard(view) {
   const myToken = ++dashRenderToken;
   // Pipeline data feeds the Deal funnel card (stage counts + conversions).
@@ -968,11 +1028,18 @@ async function renderDashboard(view) {
       meetEvents.push(...(r.value.events || []));
     }
     if (targetId) meetEvents = meetEvents.filter((e) => !e.calendarId || e.calendarId === targetId);
+    // Batch 21c: the three month windows overlap (the Worker widens
+    // each by a day) — dedupe by event id at the merge point, before
+    // the selectors run, so a meet can never render twice.
+    meetEvents = dedupeEvents(meetEvents);
   } catch { meetEvents = []; }
   if (myToken !== dashRenderToken) return; // superseded by a newer render
   const nowMs = Date.now();
-  const meetings = upcomingMeetings(meetEvents, nowMs);
-  const past = pastMeetings(meetEvents, nowMs);
+  // Batch 21c: an expanded section shows the full list (no cap);
+  // collapsed, the 8-row cap. The selectors dedupe again, so a
+  // doubled input can never double the rows.
+  const meetings = upcomingMeetings(meetEvents, nowMs, UPCOMING_MEETINGS_DAYS, meetExpanded.upcoming ? Infinity : UPCOMING_MEETINGS_MAX);
+  const past = pastMeetings(meetEvents, nowMs, PAST_MEETINGS_DAYS, meetExpanded.past ? Infinity : PAST_MEETINGS_MAX);
   const periodLeads = allLeads.filter((l) => inPeriod(l.firstContactAt, dashPeriod, nowMs));
   const f = funnelStats(periodLeads);
   const pipeValue = openPipelineValue(periodLeads);
@@ -1001,8 +1068,8 @@ async function renderDashboard(view) {
       </div>
       <div class="period-toggle" role="group" aria-label="Period">${[7, 30, 90].map((n) => `<button class="period-btn ${dashPeriod === n ? 'active' : ''}" data-period="${n}">${n} days</button>`).join('')}</div>
     </div>
-    ${upcomingMeetingsHtml(meetings, allLeads, nowMs)}
-    ${pastMeetingsHtml(past, allLeads, nowMs)}
+    ${upcomingMeetingsHtml(meetings, allLeads, nowMs, { expanded: meetExpanded.upcoming, cap: UPCOMING_MEETINGS_MAX })}
+    ${pastMeetingsHtml(past, allLeads, nowMs, { expanded: meetExpanded.past })}
     <div class="kpi-grid kpi-hero">
       <div class="kpi" data-hero="total"><div class="kpi-num" data-hero-total-num>${f.total}</div><div class="kpi-label">Leads</div><div class="muted" data-per-day>${(f.total / dashPeriod).toFixed(1)} per day</div></div>
       <div class="kpi" data-hero="qualified"><div class="kpi-num">${f.qualified}</div><div class="kpi-label">Qualified leads</div><div class="muted">${pctLabel(f.qualifiedPct)} of leads qualify</div></div>
@@ -1135,6 +1202,9 @@ async function renderDashboard(view) {
   // — no handler needed.
   bindMeetingButtons(view, meetings, allLeads, nowMs);
   bindMeetingButtons(view, past, allLeads, nowMs, 'past');
+  // Batch 21c: the "+N more / Show fewer" toggles for both sections.
+  bindMeetMoreButtons(view);
+  bindMeetMoreButtons(view, 'past');
   // Batch 15: the Dashboard is where staleness is known (d.sync came
   // from /api/dashboard) — highlight the topbar Sync button here so a
   // stale ERP is obvious the moment the Dashboard loads. Batch 17:
