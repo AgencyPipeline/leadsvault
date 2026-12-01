@@ -343,9 +343,15 @@ html[data-theme="dark"] .kpi-pipeline .kpi-num { color: #8fb0ff; }
 .chart-wrap { position: relative; }
 .chart-tip { position: absolute; z-index: 5; pointer-events: none; background: var(--card); color: var(--ink); border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 6px 10px; font-size: 13px; line-height: 1.35; box-shadow: 0 8px 24px rgba(10,31,68,.18); white-space: nowrap; }
 .chart-hit { fill: transparent; cursor: pointer; touch-action: manipulation; }
-.chart-hit:hover, .chart-hit:focus { fill: var(--accent-soft); outline: none; }
+/* Batch 32: no hover band — the hit rect stays transparent on hover,
+   tap and focus. The active day is shown by its dots only (below),
+   so the chart stays neat and clean with just a tooltip. */
+.chart-hit:hover, .chart-hit:focus { fill: transparent; outline: none; }
 .chart-dot-all { fill: var(--chart-all); }
 .chart-dot-qual { fill: var(--chart-qual); }
+/* Batch 32: the active (hovered / tapped / focused) day's dots grow
+   slightly and gain a ring — the only hover indication on the chart. */
+.chart-dot-active { r: 4.5; stroke: var(--card); stroke-width: 1.5; }
 .active-filters { display: flex; gap: var(--space-2); flex-wrap: wrap; margin-bottom: var(--space-3); }
 .filter-chip { background: var(--accent-soft); color: var(--ink); border: 1px solid var(--line); border-radius: 999px; padding: 6px 12px; font-size: 13px; cursor: pointer; }
 .funnel-step { margin-bottom: var(--space-3); }

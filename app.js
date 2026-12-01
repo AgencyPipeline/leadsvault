@@ -1214,6 +1214,15 @@ function chartDayTap(armedDay, dayKey, pointerType) {
   if (pointerType === 'mouse' || pointerType === 'pen' || armedDay === dayKey) return { action: 'open', armedDay: '' };
   return { action: 'tip', armedDay: dayKey };
 }
+// Batch 32: emphasise one chart day's dots — the only hover / tap /
+// focus indication on the chart (no background band). Passing '' (or
+// a day with no dots) clears every dot. The dots carry data-day so
+// the two dots of a day are found without touching the hit rects.
+function setChartActiveDay(chartWrap, dayKey) {
+  if (!chartWrap) return;
+  chartWrap.querySelectorAll('.chart-dot-all').forEach((dot) => dot.classList.toggle('chart-dot-active', dot.dataset.day === dayKey));
+  chartWrap.querySelectorAll('.chart-dot-qual').forEach((dot) => dot.classList.toggle('chart-dot-active', dot.dataset.day === dayKey));
+}
 // Two-line SVG chart (grey = all leads, blue + fill = qualified).
 // Pure string output — no chart library, no network.
 // Batch 31: each day gets an invisible hit rect (the tap target) and
@@ -1240,7 +1249,9 @@ function dailyChartSvg(series) {
     const x1 = series.length <= 1 ? W - PR : Math.min(W - PR, x(i) + step / 2);
     return `<rect class="chart-hit" data-day="${esc(d.date)}" x="${x0.toFixed(1)}" y="0" width="${Math.max(1, x1 - x0).toFixed(1)}" height="${H}" tabindex="0" role="button" aria-label="${esc(chartDayTip(d))} — tap to open those leads"/>`;
   }).join('');
-  const dots = series.map((d, i) => `<circle cx="${x(i).toFixed(1)}" cy="${y(d.total).toFixed(1)}" r="3" class="chart-dot-all"/><circle cx="${x(i).toFixed(1)}" cy="${y(d.qualified).toFixed(1)}" r="3" class="chart-dot-qual"/>`).join('');
+  // Batch 32: each dot carries its day (data-day) so the active-day
+  // emphasis can find a day's two dots without touching the hit rects.
+  const dots = series.map((d, i) => `<circle cx="${x(i).toFixed(1)}" cy="${y(d.total).toFixed(1)}" r="3" class="chart-dot-all" data-day="${esc(d.date)}"/><circle cx="${x(i).toFixed(1)}" cy="${y(d.qualified).toFixed(1)}" r="3" class="chart-dot-qual" data-day="${esc(d.date)}"/>`).join('');
   return `<svg class="dash-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Leads and qualified leads per day">${gridVals.map((v) => `<line x1="${PL}" y1="${y(v)}" x2="${W - PR}" y2="${y(v)}" class="chart-grid"/><text x="${PL - 6}" y="${y(v) + 4}" class="chart-axis" text-anchor="end">${v}</text>`).join('')}<path d="${area}" class="chart-area"/><path d="${line('total')}" class="chart-line-all" fill="none"/><path d="${line('qualified')}" class="chart-line-qual" fill="none"/>${dots}${hit}<text x="${x(0)}" y="${H - 6}" class="chart-axis">${esc(label(series[0]))}</text><text x="${x(mid)}" y="${H - 6}" class="chart-axis" text-anchor="middle">${esc(label(series[mid]))}</text><text x="${x(series.length - 1)}" y="${H - 6}" class="chart-axis" text-anchor="end">${esc(label(series[series.length - 1]))}</text></svg>`;
 }
 
@@ -2127,18 +2138,36 @@ async function renderDashboard(view) {
   const hideChartTip = () => { if (chartTip) chartTip.hidden = true; };
   if (chartWrap) {
     chartWrap.querySelectorAll('.chart-hit').forEach((el) => {
-      el.addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse') showChartTip(el.dataset.day, e.clientX, e.clientY); });
+      el.addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse') { showChartTip(el.dataset.day, e.clientX, e.clientY); setChartActiveDay(chartWrap, el.dataset.day); } });
+      // Batch 32: leaving a day clears its dot emphasis (mouse only —
+      // a touch pointer "leaves" right after the tap, which would
+      // strip the emphasis while the tooltip is still being read).
+      el.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') setChartActiveDay(chartWrap, ''); });
       el.addEventListener('pointerup', (e) => {
         const res = chartDayTap(chartArmedDay, el.dataset.day, e.pointerType);
         chartArmedDay = res.armedDay;
-        if (res.action === 'open') goToLeads('all', { date: el.dataset.day });
-        else showChartTip(el.dataset.day, e.clientX, e.clientY);
+        if (res.action === 'open') { setChartActiveDay(chartWrap, ''); goToLeads('all', { date: el.dataset.day }); }
+        else { showChartTip(el.dataset.day, e.clientX, e.clientY); setChartActiveDay(chartWrap, el.dataset.day); }
       });
+      // Batch 32: keyboard focus shows the same dot emphasis (the
+      // focus indication — the hit rect itself never fills) plus the
+      // tooltip, centred on the day; blur clears both.
+      el.addEventListener('focus', () => {
+        setChartActiveDay(chartWrap, el.dataset.day);
+        const r = el.getBoundingClientRect();
+        showChartTip(el.dataset.day, r.left + r.width / 2, r.top + r.height / 2);
+      });
+      el.addEventListener('blur', () => { setChartActiveDay(chartWrap, ''); hideChartTip(); });
       el.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); goToLeads('all', { date: el.dataset.day }); }
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setChartActiveDay(chartWrap, ''); goToLeads('all', { date: el.dataset.day }); }
       });
     });
-    chartWrap.addEventListener('pointerleave', hideChartTip);
+    // Batch 32: pointerleave hides the tip and clears the dot
+    // emphasis — mouse only. For touch the pointer "leaves" right
+    // after the tap, so hiding here would flash the tooltip away
+    // before it can be read; on touch the tip stays until the second
+    // tap navigates (the view re-renders) or another day is tapped.
+    chartWrap.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') { hideChartTip(); setChartActiveDay(chartWrap, ''); } });
   }
   // Hero KPI cards open the matching view, like the KPI cards below.
   const heroTarget = {
