@@ -538,6 +538,7 @@ async function route() {
     else if (r === 'pipeline') await renderPipeline(view);
     else if (r === 'contacts') await renderContacts(view);
     else if (r === 'activities') await renderActivities(view);
+    else if (r === 'todo') await renderTodo(view);
     else if (r === 'calendar') await renderCalendar(view);
     else if (r === 'past-meetings') await renderPastMeetings(view);
     else if (r === 'reports') await renderReports(view);
@@ -1338,26 +1339,69 @@ function goToLeads(view, filters) {
 // a drag. While a touch drag is active, dragging near the left/right edge
 // auto-scrolls the kanban so far columns can be reached.
 //
-// A drag never moves the card in the DOM before the server confirms it:
-// the PATCH goes first, then the view re-renders. On failure the card
-// stays where it was and the error is toasted. The status/stage <select>
-// on each card keeps working as the fallback. A click that follows a
-// drag is suppressed (see openLead) so the lead modal does not open by
-// accident.
+// A drag moves the card in the DOM optimistically (moveKanbanCardDom)
+// and the PATCH confirms it after — the board never waits on the
+// network, and on failure the card moves back. The status/stage
+// <select> on each card keeps working as the fallback. A click that
+// follows a drag is suppressed (see openLead) so the lead modal does
+// not open by accident. Nothing here ever touches location.hash or
+// the route: a drag only ever re-renders the board it is already on.
 
 let kanbanSuppressClickUntil = 0;
-function kanbanClickSuppressed() { return Date.now() < kanbanSuppressClickUntil; }
+let kanbanSettleUntil = 0;
+function kanbanClickSuppressed() { return Date.now() < kanbanSuppressClickUntil || Date.now() < kanbanSettleUntil; }
 function kanbanNoteDragged() { kanbanSuppressClickUntil = Date.now() + 250; }
+// Batch 24: the settle window. The old code only had the 250ms note,
+// but the drop's PATCH + loadLeads round trip routinely takes longer
+// than that on a phone connection — a tap landing in the gap hit the
+// freshly rendered card and opened the lead modal, which took the
+// user off the board (the reported "drag goes to the Dashboard").
+// The settle window is set only AFTER the re-render lands, so no tap
+// can slip through between the drop and the settle.
+function kanbanNoteSettled() { kanbanSettleUntil = Date.now() + 400; }
 
-async function moveKanbanCard(leadId, field, targetStage, rerender, toastMsg) {
+// Move a card element into its new column in the DOM, right now —
+// the board shows the move before the server answers, and the two
+// column counts move with it. Also flips the card's own <select> to
+// the new stage so the card never disagrees with its column. Pure
+// DOM work: no fetch, no route change, no reload.
+function moveKanbanCardDom(kanbanEl, leadId, targetStage) {
+  if (!kanbanEl || !kanbanEl.querySelector) return;
+  const card = kanbanEl.querySelector(`[data-lead="${leadId}"]`);
+  if (!card) return;
+  const toCol = kanbanEl.querySelector(`[data-stage="${targetStage}"]`);
+  if (!toCol) return;
+  const cols = kanbanEl.querySelectorAll ? kanbanEl.querySelectorAll('[data-stage]') : [];
+  let fromCol = null;
+  for (const col of cols) { if (col.contains && col.contains(card)) { fromCol = col; break; } }
+  const bump = (col, delta) => {
+    if (!col || !col.querySelector) return;
+    const h3 = col.querySelector('h3');
+    if (!h3 || typeof h3.textContent !== 'string') return;
+    h3.textContent = h3.textContent.replace(/\(\d+\)/, (m) => `(${Math.max(0, Number(m.slice(1, -1)) + delta)})`);
+  };
+  if (fromCol && fromCol !== toCol) { bump(fromCol, -1); bump(toCol, 1); }
+  toCol.appendChild(card);
+  const sel = card.querySelector ? card.querySelector('select') : null;
+  if (sel) sel.value = targetStage;
+}
+
+async function moveKanbanCard(leadId, field, targetStage, rerender, toastMsg, kanbanEl) {
+  kanbanNoteDragged();
+  const lead = leadsCache.find((l) => l.id === leadId);
+  const prevStage = lead ? lead[field] : undefined;
+  if (lead) lead[field] = targetStage;
+  moveKanbanCardDom(kanbanEl, leadId, targetStage);
   try {
     await api(`/api/leads/${leadId}`, 'PATCH', { [field]: targetStage });
     toast(toastMsg);
-    rerender();
   } catch (e) {
+    if (lead && prevStage !== undefined) lead[field] = prevStage;
+    if (prevStage !== undefined) moveKanbanCardDom(kanbanEl, leadId, prevStage);
     toast(e.message);
-    rerender();
   }
+  try { await rerender(); } catch (e) { /* renderLeads/renderPipeline show their own error state */ }
+  kanbanNoteSettled();
 }
 
 function kanbanScrollStep(kanbanEl) {
@@ -1457,7 +1501,7 @@ function bindKanbanTouch(card, kanbanEl, opts) {
     active = false;
     kanbanNoteDragged();
     if (commit && target && target !== fromStage()) {
-      moveKanbanCard(leadId, opts.field, target, opts.rerender, opts.toastMsg);
+      moveKanbanCard(leadId, opts.field, target, opts.rerender, opts.toastMsg, kanbanEl);
     }
   }
 
@@ -1543,9 +1587,259 @@ function enableKanban(kanbanEl, opts) {
       const target = col.dataset.stage;
       if (dragLeadId == null || target === dragFromStage) return;
       kanbanNoteDragged();
-      moveKanbanCard(dragLeadId, opts.field, target, opts.rerender, opts.toastMsg);
+      moveKanbanCard(dragLeadId, opts.field, target, opts.rerender, opts.toastMsg, kanbanEl);
     });
   });
+}
+
+// --- To-do (batch 24) --------------------------------------------------
+// Two sections, one list, no page refresh anywhere.
+//
+// Section 1 — Follow-ups: derived from the leads themselves (no new
+// storage, works against the live Worker today). Every lead with a
+// next follow-up date (col Q) or a next action (col V), grouped
+// Overdue / Today / Upcoming. Call and WhatsApp reuse the existing
+// buttons; Mark done clears the follow-up AND the action (so the lead
+// leaves the list) and the server logs it in the Activity Log as
+// "Updated: Next action, Next follow-up"; Snooze moves the date to
+// tomorrow (IST) and keeps the action.
+//
+// Section 2 — Day-to-day team tasks: free tasks not tied to a lead,
+// stored in the Worker D1 `tasks` table (batch 24, Worker 1.0.12).
+// The live Worker is still 1.0.10, so GET /api/tasks 404s there —
+// loadTasks swallows that and the section shows one plain note
+// ("Team tasks sync with the next ERP update.") instead of the list.
+// No toast, no crash, and the follow-ups section is unaffected.
+let tasksCache = [];
+let tasksLoaded = false;
+let tasksUnavailable = false;
+
+// Pure: group follow-up leads into Overdue / Today / Upcoming.
+// todayStr is YYYY-MM-DD in IST. A lead with an action but no date
+// lands in Upcoming (shown as "No date").
+function followUpsFor(leads, todayStr) {
+  const groups = { overdue: [], today: [], upcoming: [] };
+  for (const l of leads || []) {
+    const d = String(l.nextFollowUp || '').slice(0, 10);
+    const a = String(l.nextAction || '');
+    if (!d && !a) continue;
+    const item = { lead: l, date: d, action: a };
+    if (!d) groups.upcoming.push(item);
+    else if (d < todayStr) groups.overdue.push(item);
+    else if (d === todayStr) groups.today.push(item);
+    else groups.upcoming.push(item);
+  }
+  groups.overdue.sort((x, y) => (x.date || '').localeCompare(y.date || ''));
+  groups.today.sort((x, y) => (x.lead.fullName || '').localeCompare(y.lead.fullName || ''));
+  groups.upcoming.sort((x, y) => (x.date || '9999').localeCompare(y.date || '9999'));
+  return groups;
+}
+
+// Today / tomorrow in IST (YYYY-MM-DD). toISOString is UTC — between
+// 00:00 and 05:29 IST it would land on the previous day.
+function todayIstStr() { return istParts(new Date()).date; }
+function tomorrowIstStr() { return istParts(new Date(Date.now() + 24 * 60 * 60 * 1000)).date; }
+
+async function loadTasks() {
+  if (tasksLoaded) return tasksCache;
+  try {
+    const d = await api('/api/tasks');
+    tasksCache = Array.isArray(d.tasks) ? d.tasks : [];
+    tasksUnavailable = false;
+  } catch (e) {
+    // The live Worker (1.0.10) has no /api/tasks yet — degrade to the
+    // plain note. Deliberately no toast: this is expected until the
+    // Worker deploy lands, not an error the team should chase.
+    tasksCache = [];
+    tasksUnavailable = true;
+  }
+  tasksLoaded = true;
+  return tasksCache;
+}
+
+function todoFollowUpRow(item) {
+  const l = item.lead;
+  const wa = waHref(l.whatsappNumber);
+  return `<div class="todo-row" data-todo-lead="${l.id}">
+    <div class="todo-main">
+      <strong>${esc(l.fullName || l.whatsappNumber || 'Unnamed')}</strong>
+      <span class="muted">${esc(l.whatsappNumber || '')}</span>
+      ${item.action ? `<span class="muted">· ${esc(item.action)}</span>` : ''}
+    </div>
+    <div class="todo-when">${item.date ? esc(item.date) : 'No date'}</div>
+    <div class="todo-actions">
+      <button class="btn-call" data-todo-call="${l.id}">Call</button>
+      ${wa ? `<a class="btn-wa" href="${wa}" target="_blank" rel="noopener">WhatsApp</a>` : ''}
+      <button class="btn-secondary" data-todo-snooze="${l.id}">Snooze to tomorrow</button>
+      <button class="btn-secondary" data-todo-done="${l.id}">Mark done</button>
+    </div>
+  </div>`;
+}
+
+function todoFollowUpsHtml() {
+  const groups = followUpsFor(leadsCache, todayIstStr());
+  const total = groups.overdue.length + groups.today.length + groups.upcoming.length;
+  const groupHtml = (title, items, emptyNote) => items.length
+    ? `<h3>${title} (${items.length})</h3><div class="todo-list">${items.map(todoFollowUpRow).join('')}</div>`
+    : `<h3>${title} (0)</h3><p class="muted">${emptyNote}</p>`;
+  return `<h2>Follow-ups${total ? ` (${total})` : ''}</h2>
+    ${groupHtml('Overdue', groups.overdue, 'Nothing overdue.')}
+    ${groupHtml('Today', groups.today, 'Nothing due today.')}
+    ${groupHtml('Upcoming', groups.upcoming, 'Nothing scheduled.')}`;
+}
+
+function todoTaskRow(t) {
+  const lead = t.lead_id ? leadsCache.find((l) => l.id === t.lead_id) : null;
+  return `<div class="todo-row ${t.done ? 'done' : ''}" data-task="${t.id}">
+    <label class="todo-check"><input type="checkbox" data-task-done="${t.id}" ${t.done ? 'checked' : ''}> <span>${esc(t.title)}</span></label>
+    <div class="todo-meta">
+      <input type="date" data-task-due="${t.id}" value="${esc(t.due_date || '')}" aria-label="Due date">
+      <input type="text" data-task-owner="${t.id}" value="${esc(t.owner || '')}" placeholder="Assignee" aria-label="Assignee">
+      ${lead ? `<span class="muted">· ${esc(lead.fullName || lead.whatsappNumber)}</span>` : ''}
+    </div>
+    <button class="btn-secondary" data-task-del="${t.id}">Delete</button>
+  </div>`;
+}
+
+function todoTasksHtml() {
+  if (tasksUnavailable) return '<h2>Team tasks</h2><p class="muted">Team tasks sync with the next ERP update.</p>';
+  const open = tasksCache.filter((t) => !t.done).sort((a, b) => (a.due_date || '9999').localeCompare(b.due_date || '9999'));
+  const done = tasksCache.filter((t) => t.done);
+  const leadOptions = '<option value="">No lead</option>' + leadsCache.map((l) => `<option value="${l.id}">${esc(l.fullName || l.whatsappNumber || '')}</option>`).join('');
+  return `<h2>Team tasks${tasksCache.length ? ` (${open.length} open)` : ''}</h2>
+    <div class="todo-add">
+      <input id="todo-new-title" placeholder="New task…">
+      <input id="todo-new-due" type="date" value="${todayIstStr()}">
+      <input id="todo-new-owner" placeholder="Assignee">
+      <select id="todo-new-lead">${leadOptions}</select>
+      <button class="btn-primary" id="todo-add">Add task</button>
+    </div>
+    ${open.length ? `<div class="todo-list">${open.map(todoTaskRow).join('')}</div>` : '<p class="muted">No open tasks.</p>'}
+    ${done.length ? `<h3>Done (${done.length})</h3><div class="todo-list">${done.map(todoTaskRow).join('')}</div>` : ''}`;
+}
+
+// Render the whole To-do (both sections) into any container — the
+// full To-do view and the panel on the Kanban board share this one
+// function, so an action in either place updates the same way. Re-
+// renders only the container it is given: the board, the route and
+// the rest of the page are never touched.
+function renderTodoInto(el, opts) {
+  if (!el) return;
+  el.innerHTML = `
+    ${opts && opts.panel ? '<div class="page-head"><h2>To-do</h2><p class="sub"><a href="#/todo">Open full to-do</a></p></div>' : ''}
+    <section class="todo-section">${todoFollowUpsHtml()}</section>
+    <section class="todo-section">${todoTasksHtml()}</section>`;
+  bindTodoActions(el);
+}
+
+function bindTodoActions(el) {
+  el.querySelectorAll('[data-todo-call]').forEach((b) => b.addEventListener('click', () => {
+    const lead = leadsCache.find((l) => l.id === Number(b.dataset.todoCall));
+    if (lead) confirmAndCall(lead);
+  }));
+  el.querySelectorAll('[data-todo-snooze]').forEach((b) => b.addEventListener('click', () => todoSnooze(Number(b.dataset.todoSnooze))));
+  el.querySelectorAll('[data-todo-done]').forEach((b) => b.addEventListener('click', () => todoMarkDone(Number(b.dataset.todoDone))));
+  const addBtn = el.querySelector('#todo-add');
+  if (addBtn) addBtn.addEventListener('click', () => {
+    const titleEl = el.querySelector('#todo-new-title');
+    const dueEl = el.querySelector('#todo-new-due');
+    const ownerEl = el.querySelector('#todo-new-owner');
+    const leadEl = el.querySelector('#todo-new-lead');
+    todoCreateTask({
+      title: titleEl ? titleEl.value.trim() : '',
+      due_date: dueEl ? dueEl.value : '',
+      owner: ownerEl ? ownerEl.value.trim() : '',
+      lead_id: leadEl && leadEl.value ? Number(leadEl.value) : null,
+    });
+  });
+  el.querySelectorAll('[data-task-done]').forEach((cb) => cb.addEventListener('change', () => todoToggleTask(Number(cb.dataset.taskDone), cb.checked)));
+  el.querySelectorAll('[data-task-due]').forEach((inp) => inp.addEventListener('change', () => todoPatchTask(Number(inp.dataset.taskDue), { due_date: inp.value })));
+  el.querySelectorAll('[data-task-owner]').forEach((inp) => inp.addEventListener('change', () => todoPatchTask(Number(inp.dataset.taskOwner), { owner: inp.value.trim() })));
+  el.querySelectorAll('[data-task-del]').forEach((b) => b.addEventListener('click', () => todoDeleteTask(Number(b.dataset.taskDel))));
+}
+
+// Re-render every To-do container on screen (the full view and/or
+// the Kanban panel) from the caches — in place, no reload, no route
+// change. If none is on screen there is nothing to do.
+function rerenderTodoRoots() {
+  if (typeof document === 'undefined' || !document.querySelectorAll) return;
+  document.querySelectorAll('[data-todo-root]').forEach((el) => renderTodoInto(el, { panel: el.dataset && el.dataset.todoPanel === '1' }));
+}
+
+// Mark done: clears the follow-up date AND the action, so the lead
+// leaves the list. The server records the change in the Activity Log
+// ("Updated: Next action, Next follow-up") and marks the lead
+// pendingPush, so it syncs to the sheet like any other edit.
+async function todoMarkDone(leadId) {
+  const lead = leadsCache.find((l) => l.id === leadId);
+  if (!lead) return;
+  try {
+    const d = await api(`/api/leads/${leadId}`, 'PATCH', { nextFollowUp: '', nextAction: '' });
+    if (d && d.lead) Object.assign(lead, d.lead);
+    else { lead.nextFollowUp = ''; lead.nextAction = ''; lead.pendingPush = 1; }
+    rerenderTodoRoots();
+  } catch (e) { toast(e.message); }
+}
+
+// Snooze: same action, tomorrow (IST). The lead stays in the list,
+// now under Tomorrow / Upcoming.
+async function todoSnooze(leadId) {
+  const lead = leadsCache.find((l) => l.id === leadId);
+  if (!lead) return;
+  const tomorrow = tomorrowIstStr();
+  try {
+    const d = await api(`/api/leads/${leadId}`, 'PATCH', { nextFollowUp: tomorrow });
+    if (d && d.lead) Object.assign(lead, d.lead);
+    else { lead.nextFollowUp = tomorrow; lead.pendingPush = 1; }
+    rerenderTodoRoots();
+  } catch (e) { toast(e.message); }
+}
+
+async function todoCreateTask(body) {
+  const title = String(body.title || '').trim();
+  if (!title) { toast('Give the task a title.'); return; }
+  try {
+    const d = await api('/api/tasks', 'POST', { title, due_date: body.due_date || '', owner: body.owner || '', lead_id: body.lead_id || null });
+    if (d && d.task) tasksCache.unshift(d.task);
+    else { tasksLoaded = false; await loadTasks(); }
+    rerenderTodoRoots();
+  } catch (e) { toast(e.message); }
+}
+
+async function todoToggleTask(id, done) {
+  try {
+    const d = await api(`/api/tasks/${id}`, 'PATCH', { done });
+    const t = tasksCache.find((x) => x.id === id);
+    if (t) { if (d && d.task) Object.assign(t, d.task); else t.done = !!done; }
+    rerenderTodoRoots();
+  } catch (e) { toast(e.message); rerenderTodoRoots(); }
+}
+
+async function todoPatchTask(id, patch) {
+  try {
+    const d = await api(`/api/tasks/${id}`, 'PATCH', patch);
+    const t = tasksCache.find((x) => x.id === id);
+    if (t) { if (d && d.task) Object.assign(t, d.task); else Object.assign(t, patch); }
+    rerenderTodoRoots();
+  } catch (e) { toast(e.message); rerenderTodoRoots(); }
+}
+
+async function todoDeleteTask(id) {
+  try {
+    await api(`/api/tasks/${id}`, 'DELETE');
+    tasksCache = tasksCache.filter((x) => x.id !== id);
+    rerenderTodoRoots();
+  } catch (e) { toast(e.message); }
+}
+
+async function renderTodo(view) {
+  view = view || $('#view');
+  await loadLeads();
+  await loadTasks();
+  view.innerHTML = `<div class="page-head"><h1>To-do</h1>
+    <p class="sub">Follow-ups and day-to-day tasks.</p></div>
+    <div data-todo-root></div>`;
+  renderTodoInto(view.querySelector('[data-todo-root]'));
 }
 
 async function renderLeads(view) {
@@ -1599,12 +1893,19 @@ async function renderLeads(view) {
         <div class="name">${esc(l.fullName || 'No name')}${isNewLead(l) ? ' ' + newBadgeHtml() : ''}</div>
         <div class="meta">${esc(l.whatsappNumber)} · ${l.score} · ${esc(l.aiStatus || '')}${l.pendingPush ? ' · <strong>Local edits</strong>' : ''}</div>
         <select data-move="${l.id}" onclick="event.stopPropagation()">${selectOptions(LEAD_STATUSES, l.leadStatus)}</select>
-      </div>`).join('')}</div>`).join('')}</div>`;
+      </div>`).join('')}</div>`).join('')}</div>
+      <div data-todo-root data-todo-panel="1" class="todo-panel"></div>`;
     body.querySelectorAll('[data-move]').forEach((sel) => sel.addEventListener('change', async () => {
       try { await api(`/api/leads/${sel.dataset.move}`, 'PATCH', { leadStatus: sel.value }); toast('Status updated.'); renderLeads(); }
       catch (e) { toast(e.message); }
     }));
     enableKanban(body.querySelector('.kanban'), { field: 'leadStatus', rerender: () => renderLeads(), toastMsg: 'Status updated.' });
+    // The To-do panel lives under the board (same content as the full
+    // To-do view). loadTasks is cached after the first call, so this
+    // adds no fetch on later renders; until the Worker deploy lands
+    // the team-tasks section shows its plain note instead.
+    await loadTasks();
+    renderTodoInto(body.querySelector('[data-todo-root]'), { panel: true });
   }
   view.querySelectorAll('[data-lead]').forEach((el) => el.addEventListener('click', () => openLead(Number(el.dataset.lead))));
 }
